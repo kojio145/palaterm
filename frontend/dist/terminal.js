@@ -27,8 +27,14 @@ function bytesToB64(bytes) {
 // what the page's handlers set); no state is kept, so a drag whose source
 // is redrawn away (its dragend never reaching document) cannot leave the
 // window taking outside drops (review 2026-12-04 3rd B).
+// The mark is this window's own (a random part in the type name — all a
+// dragover can read of a drag is its type names): a drag begun in another
+// PalaTerm window carried the shared mark and passed as one of this page's
+// (review 2026-12-05). It is an outside drag now, like any other.
 (function guardOutsideDrops() {
-  const MARK = "application/x-palaterm";
+  const rnd = new Uint8Array(12);
+  try { crypto.getRandomValues(rnd); } catch (err) { rnd.forEach((_, i) => { rnd[i] = Math.floor(Math.random() * 256); }); }
+  const MARK = "application/x-palaterm-" + [...rnd].map(b => b.toString(16).padStart(2, "0")).join("");
   document.addEventListener("dragstart", e => {
     try { if (e.dataTransfer) e.dataTransfer.setData(MARK, "1"); } catch (err) {}
   }, true);

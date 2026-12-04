@@ -349,7 +349,40 @@ var sshKeywords = map[string]bool{
 	"logical-system": true, "vrf": true, "source-interface": true, "port": true,
 	// IOS-XR "ssh host username ops", "cipher", "source-ip" (review
 	// 2026-12-04 3rd B-1).
-	"username": true, "cipher": true, "source": true, "source-ip": true,
+	"username": true, "cipher": true, "source-ip": true,
+}
+
+// "source" after "ssh host" is two things: a network OS's option naming
+// where the connection leaves from ("source Loopback0", "source 192.0.2.1",
+// "source interface ge-0/0/0.0"), or the shell's command run on the far
+// end ("ssh jump1 source ./x.sh"), which is checked like any other. It is
+// the option only when what follows is an address or an interface name
+// (review 2026-12-05: as a keyword outright it hid the shell's).
+var (
+	reSourceAddr = regexp.MustCompile(`^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$`)
+	// Loopback0, GigabitEthernet0/0/0, ge-0/0/0.0, MgmtEth0/RP0/CPU0/0.
+	reSourceIface = regexp.MustCompile(`^[A-Za-z][A-Za-z-]*\d+(?:[/.:][A-Za-z]*\d+)*$`)
+	// "Loopback 0": the kind and the number as two words.
+	reIfaceKind = regexp.MustCompile(`^[A-Za-z][A-Za-z-]*$`)
+	reIfaceNum  = regexp.MustCompile(`^\d+(?:[/.:]\d+)*$`)
+)
+
+// sshSourceOption reports that "source" at f[i] is the ssh's own option
+// (see reSourceAddr).
+func sshSourceOption(f []string, i int) bool {
+	if i+1 >= len(f) {
+		return true // nothing follows: no command either way
+	}
+	next := f[i+1]
+	switch {
+	case sshKeywords[strings.ToLower(next)]: // "source interface …", "source vrf …"
+		return true
+	case reSourceAddr.MatchString(next), reSourceIface.MatchString(next):
+		return true
+	case i+2 < len(f) && reIfaceKind.MatchString(next) && reIfaceNum.MatchString(f[i+2]):
+		return true
+	}
+	return false
 }
 
 // innerCommand is the command line probe has run by another program: the
@@ -373,6 +406,9 @@ func innerCommand(probe string) (string, bool) {
 	}
 	i++ // the host
 	if i >= len(f) || sshKeywords[strings.ToLower(f[i])] {
+		return "", false
+	}
+	if strings.EqualFold(f[i], "source") && sshSourceOption(f, i) {
 		return "", false
 	}
 	// The rest of the line from that word on, quotes as written.

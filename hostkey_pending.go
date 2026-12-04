@@ -196,11 +196,18 @@ func (a *App) writePendingPinsFile() error {
 
 // savePendingPinsForExit is the exit's: pins still waiting for an unlock
 // are written to the file, waiting up to max for the key the Lock started.
+// With the vault open, the pins an unlock took in that no save has written
+// are (writeTakenPinsFile).
 func (a *App) savePendingPinsForExit(max time.Duration) {
 	a.mu.Lock()
 	ready := a.pinReady
 	need := a.inv == nil && (len(a.pendingPins) > 0 || len(a.pinFileTaken) > 0)
+	open := a.inv != nil && len(a.pinFileTaken) > 0
 	a.mu.Unlock()
+	if open {
+		_ = a.writeTakenPinsFile()
+		return
+	}
 	if !need {
 		return
 	}
@@ -213,6 +220,57 @@ func (a *App) savePendingPinsForExit(max time.Duration) {
 	// A write that fails leaves things as they were before this file existed
 	// (the pins wait in memory only, lost with the exit).
 	_ = a.writePendingPinsFile()
+}
+
+// writeTakenPinsFile is the exit's while the vault is open: the pins an
+// unlock took in from the file that no save has written to the vault yet
+// (pinFileTaken: a vault opened read-only, a save that fails) are sealed
+// into the file again, under the password the vault is open with. Clearing
+// one of them removes the file (forgetTakenPinLocked), and the others then
+// waited in memory alone: quitting without a lock lost them, and their
+// devices were first sights again (review 2026-12-05). Only what is still
+// in pinFileTaken is written, so a cleared key does not come back.
+//
+// The key is derived outside a.mu (scrypt); the file is sealed and written
+// under it, from pinFileTaken as it is then — a save that went through
+// meanwhile (pinFileTaken nil, the file removed) is not undone.
+func (a *App) writeTakenPinsFile() error {
+	a.pinFileMu.Lock()
+	defer a.pinFileMu.Unlock()
+	a.mu.Lock()
+	password := a.password
+	need := a.inv != nil && password != "" && len(a.pinFileTaken) > 0
+	a.mu.Unlock()
+	if !need {
+		return nil
+	}
+	salt := make([]byte, pinSaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	key, err := derivePinKey(password, salt)
+	if err != nil {
+		return err
+	}
+	defer clear(key)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inv == nil || a.password != password || len(a.pinFileTaken) == 0 {
+		return nil
+	}
+	data, err := sealPins(&pinSealKey{salt: salt, key: key}, a.pinFileTaken)
+	if err != nil {
+		return err
+	}
+	path := a.pendingPinsPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // readPendingPinsFile opens the file with the password just accepted by the
@@ -253,7 +311,9 @@ func (a *App) dropTakenPinFileLocked() {
 // forgetTakenPinLocked: a host key the user clears (ClearHostKeys and the
 // like; the caller holds a.mu, the vault open) is not taken in from the
 // file again at the next unlock, nor carried over a lock — even when the
-// save of the clearing fails (review 2026-12-04 3rd B).
+// save of the clearing fails (review 2026-12-04 3rd B). The other pins
+// taken in stay in pinFileTaken: a lock writes them into the file again,
+// and so does an exit with the vault open (writeTakenPinsFile).
 func (a *App) forgetTakenPinLocked(addr string) {
 	if a.pinFileTaken == nil {
 		return

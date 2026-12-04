@@ -9,6 +9,7 @@
 // CSV's canonical English words (ssh, password, true, tunnel); the table
 // shows them in the user's language and reads either back.
 
+let GRID_MOVED = {};    // scope -> its draft is a new row order and nothing else
 let GRID_COUNTS = {};   // scope -> rows its draft has not saved (badges)
 let GRID_COLS = null;   // the backend's column list, fetched once
 let G = null;           // the open table
@@ -56,7 +57,11 @@ const GRID_FREE = { text: 1, secret: 1, int: 1, group: 1 };
 // gridNorm turns what was typed or pasted into the cell's stored value.
 function gridNorm(col, text) {
   text = String(text ?? "");
+  // A password keeps its blanks, but not the line breaks an Excel cell
+  // leaves at its end; one inside it is refused at the check (sent at login
+  // it would end the line there).
   if (col.kind !== "secret") text = text.replace(/\r?\n/g, " ");
+  else text = text.replace(/[\r\n]+$/, "");
   // Full-width letters and digits (ＳＳＨ, ２２) read as their half-width
   // selves, as internal/listimport/choices.go reads them; a name (text) is
   // kept as typed.
@@ -196,16 +201,31 @@ function gridPad() {
 function gridDirty(r) { return !gridIsBlank(r) && (!r.id || !sameCells(r.base, r.cells)); }
 function gridChangeCount() { return G ? G.rows.filter(gridDirty).length + G.deleted.length : 0; }
 function gridPayloadRows() { return G.rows.filter(r => !gridIsBlank(r)); }
+// gridMoved: the stored devices' rows stand in another order than the one
+// the table read them in (G.order0) — rows moved with Alt+↑↓ or
+// 「この並び順で確定」. The order alone is saved too.
+function gridMoved() {
+  if (!G || !G.order0) return false;
+  const now = G.rows.filter(r => r.id).map(r => r.id);
+  const here = new Set(now), known = new Set(G.order0);
+  const was = G.order0.filter(id => here.has(id));
+  const cur = now.filter(id => known.has(id));
+  return cur.some((id, i) => id !== was[i]);
+}
+function gridUnsaved() { return gridChangeCount() > 0 || gridMoved(); }
 
 // ---- badges ----
 async function loadGridCounts() {
   try { GRID_COUNTS = (await App().GridDraftCounts()) || {}; } catch (e) { GRID_COUNTS = {}; }
+  GRID_MOVED = {};
+  try { ((await App().GridDraftOrders()) || []).forEach(s => { GRID_MOVED[s] = true; }); } catch (e) { }
 }
 function gridScopeOf(group) { return group === DEV_UNGROUPED ? GRID_UNGROUPED : (group || ""); }
 function gridDraftBadge(scope, small) {
   const n = GRID_COUNTS[scope || ""];
-  if (!n) return "";
-  return `<span class="badge grid-draft" data-grid-open="${esc(scope || "")}" style="${small ? "font-size:10px;padding:2px 7px" : ""}" data-tip="${esc(t("機器一覧の「表で編集」で保存するまで、一括実行や接続は保存済みの内容で行います。クリックで表を開きます"))}">${esc(t("下書き {n} 行（未反映）", { n }))}</span>`;
+  // A draft of nothing but a new row order has no rows to count.
+  if (!n && !GRID_MOVED[scope || ""]) return "";
+  return `<span class="badge grid-draft" data-grid-open="${esc(scope || "")}" style="${small ? "font-size:10px;padding:2px 7px" : ""}" data-tip="${esc(t("機器一覧の「表で編集」で保存するまで、一括実行や接続は保存済みの内容で行います。クリックで表を開きます"))}">${esc(n ? t("下書き {n} 行（未反映）", { n }) : t("下書き 並び順（未反映）"))}</span>`;
 }
 function wireGridBadges(root) {
   root.querySelectorAll("[data-grid-open]").forEach(b => b.onclick = e => {
@@ -241,18 +261,30 @@ async function openGrid(scope) {
     deleted = (draft.deleted || []).filter(d => { seen.add(d.id); return byId.has(d.id); });
     restored += deleted.length;
     fresh.forEach(r => { if (!seen.has(r.id)) rows.push(r); });
+    // Rows were not moved in the draft: the devices stand as they are
+    // stored now (their order may have been changed elsewhere since), each
+    // in a slot of theirs, the new rows staying where they are. The table
+    // then opens with no order to save.
+    if (!draft.moved) {
+      const at = new Map(fresh.map((r, i) => [r.id, i]));
+      const stored = rows.filter(r => r.id && at.has(r.id)).sort((a, b) => at.get(a.id) - at.get(b.id));
+      let k = 0;
+      rows = rows.map(r => (r.id && at.has(r.id) ? stored[k++] : r));
+    }
   }
   G = {
     scope, cols: GRID_COLS, rows, deleted,
     sel: { ar: 0, ac: 0, fr: 0, fc: 0 }, edit: null, undo: [], redo: [], showPw: false,
     errors: {}, conflicts: {}, sort: { key: "", dir: 1 }, filter: "", colFilter: {}, view: [], vc: [], clip: null,
     savedAt: draft && draft.saved ? new Date(draft.saved) : null, saveT: null, chkT: null, mounted: false,
+    order0: fresh.map(r => r.id),
   };
   G.vis = gridLoadVis();
   gridPad();
   deviceView = { mode: "grid", group: scope === GRID_UNGROUPED ? DEV_UNGROUPED : (scope || null) };
   renderGrid(true);
   if (restored) toast(t("下書きを復元しました（{n} 行）", { n: restored }), "ok");
+  else if (gridMoved()) toast(t("下書きを復元しました（並び順）"), "ok");
   gridScheduleCheck(0);
 }
 
@@ -289,7 +321,7 @@ function gridSaveVis() { try { localStorage.setItem(GRID_VIS_KEY, JSON.stringify
 async function gridBeforeLeave() {
   if (!G) return;
   if (G.edit) gridCommitEdit();
-  if (G.saveT || gridChangeCount()) await gridSaveDraft();
+  if (G.saveT || gridUnsaved()) await gridSaveDraft();
 }
 
 function uiChoice({ title, message, buttons }) {
@@ -309,10 +341,10 @@ async function gridClose() {
   if (G.edit) gridCommitEdit();
   await gridSaveDraft();
   const n = gridChangeCount();
-  if (n) {
+  if (n || gridMoved()) {
     const c = await uiChoice({
       title: t("表の編集を終える"),
-      message: esc(t("保存していない変更が {n} 行あります。下書きは残しておき、あとで「表で編集」から続けられます。", { n })),
+      message: esc(n ? t("保存していない変更が {n} 行あります。下書きは残しておき、あとで「表で編集」から続けられます。", { n }) : t("並び順の変更を保存していません。下書きは残しておき、あとで「表で編集」から続けられます。")),
       buttons: [{ id: "cancel", label: t("キャンセル") }, { id: "discard", label: t("下書きを破棄して閉じる"), cls: "danger" }, { id: "keep", label: t("下書きを残して閉じる"), cls: "primary" }],
     });
     if (c !== "keep" && c !== "discard") return;
@@ -605,7 +637,8 @@ function gridStatus() {
   if (G.sort.key || G.filter || Object.keys(G.colFilter).length) parts.push(esc(t("並べ替え・絞り込みは表示だけ（保存される順番は変わりません）")) + (G.sort.key ? ` <a href="#" class="link" id="g-sortfix">${esc(t("この並び順で確定"))}</a>` : "") + ` <a href="#" class="link" id="g-viewreset">${esc(t("解除"))}</a>`);
   if (G.busy) parts.push(`<b style="color:var(--accent)">${esc(t("保存中…"))}</b>`);
   if (G.trouble) Object.values(G.trouble).forEach(m => parts.push(`<span style="color:var(--err)">${esc(m)}</span>`));
-  if (gridChangeCount()) parts.push(esc(G.savedAt ? t("下書きを自動保存 {t}", { t: G.savedAt.toTimeString().slice(0, 8) }) : t("下書きは自動保存されます")));
+  if (gridMoved()) parts.push(esc(t("並び順を変更（未保存）")));
+  if (gridUnsaved()) parts.push(esc(G.savedAt ? t("下書きを自動保存 {t}", { t: G.savedAt.toTimeString().slice(0, 8) }) : t("下書きは自動保存されます")));
   else parts.push(esc(t("未保存の変更はありません")));
   el.innerHTML = parts.join(t(" ・ "));
   const fix = document.getElementById("g-sortfix");
@@ -1503,11 +1536,12 @@ function gridFine(what) {
 async function gridSaveDraft() {
   if (!G) return;
   clearTimeout(G.saveT); G.saveT = null;
-  await App().SaveGridDraft(G.scope, { rows: gridPayloadRows(), deleted: G.deleted });
+  await App().SaveGridDraft(G.scope, { rows: gridPayloadRows(), deleted: G.deleted, moved: gridMoved() });
   gridFine("draft");
   G.savedAt = new Date();
   const n = gridChangeCount();
   if (n) GRID_COUNTS[G.scope] = n; else delete GRID_COUNTS[G.scope];
+  if (!n && gridMoved()) GRID_MOVED[G.scope] = true; else delete GRID_MOVED[G.scope];
   gridStatus();
 }
 function gridScheduleCheck(ms) {
@@ -1540,16 +1574,18 @@ async function gridCheck() {
 async function gridSave() {
   if (G.busy) return;
   if (G.edit) gridCommitEdit();
-  if (!gridChangeCount()) { toast(t("保存する変更はありません"), "ok"); return; }
+  if (!gridUnsaved()) { toast(t("保存する変更はありません"), "ok"); return; }
   G.busy = true;
   gridStatus();
   try { await gridSaveRun(); } finally { if (G) { G.busy = false; gridStatus(); } }
 }
 async function gridSaveRun() {
   const over = [];
+  // Rows moved: the order is saved even when no row changed.
+  const moved = gridMoved();
   let rep;
   for (;;) {
-    rep = await App().ApplyGrid({ scope: G.scope, rows: gridPayloadRows(), deleted: G.deleted, mode: "check", overwrite: over });
+    rep = await App().ApplyGrid({ scope: G.scope, rows: gridPayloadRows(), deleted: G.deleted, mode: "check", overwrite: over, moved });
     gridApplyReport(rep);
     gridRenderBody();
     const open = (rep.conflicts || []).filter(c => !over.includes(c.uid));
@@ -1583,9 +1619,13 @@ async function gridSaveRun() {
     if (rep.added) parts.push(t("追加 {n} 台", { n: rep.added }));
     if (rep.changed) parts.push(t("変更 {n} 台", { n: rep.changed }));
     if (rep.deleted) parts.push(t("削除 {n} 台", { n: rep.deleted }));
+    if (rep.reordered) parts.push(t("並び順の変更"));
+    // Moved, but the devices are stored in this very order already (set
+    // elsewhere meanwhile): nothing to write.
+    if (moved && !gridChangeCount() && !parts.length) { G.order0 = G.rows.filter(r => r.id).map(r => r.id); gridStatus(); toast(t("保存する変更はありません"), "ok"); return; }
     if (!(await uiConfirm({ title: t("表の変更を保存"), message: esc(t("{list} を保存しますか？", { list: parts.join(t("・")) })), okLabel: t("保存する"), danger: !!rep.deleted }))) return;
   }
-  rep = await App().ApplyGrid({ scope: G.scope, rows: gridPayloadRows(), deleted: G.deleted, mode, overwrite: over });
+  rep = await App().ApplyGrid({ scope: G.scope, rows: gridPayloadRows(), deleted: G.deleted, mode, overwrite: over, moved });
   await gridAfterSave(rep);
 }
 async function gridAfterSave(rep) {
@@ -1595,9 +1635,11 @@ async function gridAfterSave(rep) {
   G.deleted = G.deleted.filter(d => !gone.has(d.id));
   const n0 = Object.keys(saved).length + gone.size;
   if (rep.applied || n0) { G.undo = []; G.redo = []; }
+  // A save writes the table's row order: it is the stored order from here.
+  if (rep.applied) G.order0 = G.rows.filter(r => r.id).map(r => r.id);
   gridPad();
   const left = gridChangeCount();
-  if (left) await gridSaveDraft(); else { await App().DiscardGridDraft(G.scope); delete GRID_COUNTS[G.scope]; }
+  if (left || gridMoved()) await gridSaveDraft(); else { await App().DiscardGridDraft(G.scope); delete GRID_COUNTS[G.scope]; delete GRID_MOVED[G.scope]; }
   await refreshInventory();
   await gridCheck();
   gridView(); gridRenderBody();
@@ -1606,6 +1648,7 @@ async function gridAfterSave(rep) {
   if (Object.keys(G.errors).length) gridFocusFirstError();
   const n = Object.keys(saved).length + gone.size;
   if (!rep.applied && !n) { toast(t("保存できる行がありませんでした"), "err"); return; }
+  if (!n) { toast(t("並び順を保存しました"), "ok"); return; }
   // The undo steps went with the save (they held the rows as they were
   // before it): said, since the rows left as a draft can no longer be
   // taken back with Ctrl+Z.
@@ -1987,10 +2030,11 @@ function gridWire(root) {
   $g("g-addrow").onclick = gridAddRow;
   $g("g-discard").onclick = async () => {
     if (G.busy) { toast(t("保存中です。終わるまでお待ちください"), "err"); return; }
-    if (!gridChangeCount()) { toast(t("破棄する変更はありません"), "ok"); return; }
-    if (!(await uiConfirm({ title: t("下書きを破棄"), message: esc(t("この表の保存していない変更（{n} 行）をすべて取り消し、保存済みの内容に戻します。", { n: gridChangeCount() })), okLabel: t("破棄する"), danger: true }))) return;
+    if (!gridUnsaved()) { toast(t("破棄する変更はありません"), "ok"); return; }
+    if (!(await uiConfirm({ title: t("下書きを破棄"), message: esc(gridChangeCount() ? t("この表の保存していない変更（{n} 行）をすべて取り消し、保存済みの内容に戻します。", { n: gridChangeCount() }) : t("並び順の変更を取り消し、保存済みの並び順に戻します。")), okLabel: t("破棄する"), danger: true }))) return;
     await App().DiscardGridDraft(G.scope);
     delete GRID_COUNTS[G.scope];
+    delete GRID_MOVED[G.scope];
     const scope = G.scope;
     G = null;
     try { await openGrid(scope); }

@@ -5,7 +5,7 @@
 const App = () => window.go.main.App;
 const rt = () => window.runtime;
 
-const APP_VERSION = "1.10.11";
+const APP_VERSION = "1.10.12";
 const APP_AUTHOR = "KJO";
 
 // ---- small helpers ----
@@ -1508,7 +1508,17 @@ async function enterApp() {
 // storage (see saveUIState), so the group is read back from the request the
 // backend reports — or, on a build without it, from the result names.
 async function restoreRunFromBackend() {
-  const st = await App().GetRunStatus().catch(() => null);
+  // restoredAdHoc is used up here: from then on the toolbar says whether
+  // 今回だけ入力 is chosen (saveUIState).
+  const adHocWas = restoredAdHoc;
+  restoredAdHoc = false;
+  const seen = runDoneSeen;
+  let st = await App().GetRunStatus().catch(() => null);
+  // The batch ended while the question was on its way: its run:done got
+  // here before the answer, and the answer still says it is going — the
+  // table then stayed 実行中 for good, with no ↻ (review 2026-12-05).
+  // Asked once more; the answer now has the batch as it ended.
+  if (st && st.active && runDoneSeen !== seen) st = await App().GetRunStatus().catch(() => null);
   if (!st || (!st.active && !st.last)) { running = false; cancelling = false; return; }
   // st.last is the last batch that finished: while another is active it is
   // the one before, so an active batch's rows come from the request (or,
@@ -1519,20 +1529,28 @@ async function restoreRunFromBackend() {
     runGroupSel = req.ungrouped ? RUN_UNGROUPED : (req.group || runGroupSel);
     lastRunDry = !!req.dryRun;
     lastRunReq = { ...req };
-    if (st.active) {
-      // A batch still going: the toolbar shows what it runs with.
+    // The toolbar keeps the choices the page's storage brought back
+    // (restoreUIState), for a batch still going as for a finished one: a ↻
+    // going on (it repeats its batch, whatever the toolbar shows) used to
+    // put the batch's stage and set back into the toolbar, where they
+    // stayed after it ended (review 2026-12-05). The typed commands are
+    // not in that storage: they come back from the request (for ↻, and for
+    // 今回だけ入力… to reopen with) — the last batch's when the request
+    // going now (a ⚡, a ↻) has none; 今回だけ入力 is chosen again only
+    // when it was chosen before the reload (restoredAdHoc).
+    const lastReq = st.last && st.last.request;
+    const typed = req.adHoc && req.adHoc.length ? req.adHoc : (st.active && lastReq && lastReq.adHoc) || [];
+    if (st.active && !restoredChoices) {
+      // A page loaded with nothing in its storage (not a lock or a
+      // language switch) while a batch goes on: the toolbar shows what
+      // the batch runs with, as it always did.
       runStage = req.stage || "";
       runDirect = !!req.direct;
       if (req.adHoc && req.adHoc.length) { runSetSel = RUN_ADHOC; runAdHoc = req.adHoc.map(c => c.text).join("\n"); }
       else runSetSel = req.commandSet || "";
-    } else if (req.adHoc && req.adHoc.length) {
-      // A finished batch: the toolbar keeps the choices the page's storage
-      // brought back (restoreUIState) — a finished 作業前 batch had moved
-      // the stage on to 作業後, and the batch's own request would undo
-      // that. The typed commands are not in that storage: they come back
-      // from the request (for ↻, and for 今回だけ入力… to reopen with).
-      runAdHoc = req.adHoc.map(c => c.text).join("\n");
-      if (!runSetSel) runSetSel = RUN_ADHOC;
+    } else if (typed.length) {
+      runAdHoc = typed.map(c => c.text).join("\n");
+      if (adHocWas) runSetSel = RUN_ADHOC;
     }
   } else if (names.length && !runGroupSel) {
     // The group whose devices the names fit best (a name is unique only
@@ -1548,24 +1566,72 @@ async function restoreRunFromBackend() {
   if (st.active) {
     running = true;
     const actDry = lastRunDry; // the going batch's own (its rows' dry mark)
+    const isEnded = p => ["done", "error", "canceled"].includes(p);
+    // The device behind each going row, as the backend started it.
+    const ids = (req && req.ids) || {};
+    // Rows that ended by an event the page already has (early, below).
+    const early = {};
     // A row's ⚡ or a ↻ (request.merge) going over the last batch of this
     // group: that batch's table comes back first, quietly — and the ↻ it
     // repeats with it — then the rows going now on top, as doRun leaves
     // them (review 2026-12-04 2nd B: only the going rows came back).
+    // A ▶ over rows that stayed (request.keep: 状態: エラー, then ▶) the
+    // same way: the last batch's table first, then the new batch over it
+    // as doRun starts it (review 2026-12-05).
     const lr = st.last && st.last.request;
-    const base = req && req.merge && lr && !st.last.error && (lr.group || "") === (req.group || "") && !!lr.ungrouped === !!req.ungrouped ? st.last : null;
-    if (base) {
+    const sameGroup = req && lr && !st.last.error && (lr.group || "") === (req.group || "") && !!lr.ungrouped === !!req.ungrouped;
+    const base = sameGroup && req.merge ? st.last : null;
+    const under = sameGroup && !req.merge && req.keep && !(req.dryRun && !st.last.dryRun) ? st.last : null;
+    if (base || under) {
+      // The going rows' events that reached the page before this (the
+      // lock screen): put aside, so each row is marked from the table the
+      // backend kept — a ⚡ row that failed meanwhile was read as a failed
+      // row of the batch, and ↻ then ran the batch's commands on it
+      // (review 2026-12-05). The backend's own last events (st.events)
+      // fill the rows in below.
+      // How a row ended is kept (early): that event may be newer than
+      // the backend's answer, and put back below when the answer still
+      // has the row going — a finished row read as going became an error
+      // when the batch then stopped on an internal error, and ↻ sent its
+      // commands again (review 2026-12-05). Only how it ended: the marks
+      // stay the rebuilt row's.
+      names.forEach(n => { const s = runState[n]; if (s && isEnded(s.phase)) early[n] = s; delete runState[n]; });
+      const kept = base || under;
       lastRunReq = { ...lr };
-      lastRunDry = !!base.dryRun;
-      applyRunDone({ ...base, restored: true, quiet: true });
+      lastRunDry = !!kept.dryRun;
+      applyRunDone({ ...kept, restored: true, quiet: true });
       running = true; // the going batch's run:done applies to it
+    }
+    if (base) {
       names.forEach(n => {
-        const prev = runState[n] || {};
+        // A row of that name that was another device's is not this row (doRun).
+        const was = runState[n] || {};
+        const prev = was.id && ids[n] && was.id !== ids[n] ? {} : was;
         const row = { phase: "queued", dry: actDry };
         if (actDry && prev.logPath) row.keptLog = prev.logPath;
         if (actDry && !base.dryRun && (prev.realPending || (!prev.dry && ["error", "canceled"].includes(prev.phase)))) row.realPending = true;
+        // A row of an earlier batch stays that batch's (doRun).
+        if (prev.own && (actDry ? row.realPending : true)) row.own = prev.own;
         runState[n] = row;
       });
+      // A ↻ going with another request than the kept batch's, its rows
+      // not marked (the backend's copy lost them — a batch that stopped
+      // on an internal error keeps nothing): they are rows of the request
+      // they run with, never of the kept batch (review 2026-12-05).
+      if (!actDry && !runSameBatch(req, lr) && !names.some(n => runState[n].own)) {
+        const seq = 1 + Math.max(0, ...Object.values(runState).map(x => (x && x.own && x.own.seq) || 0));
+        const own = { req: { ...req }, dir: req.retryDir || "", seq };
+        names.forEach(n => { runState[n].own = own; });
+      }
+      // A ↻ of an earlier batch's rows: its end leaves the last batch's
+      // folder alone (runOwn).
+      if (!actDry) runOwn = (names.map(n => runState[n].own).find(Boolean)) || null;
+    } else if (under) {
+      runBatchOver(names, actDry, lastRunReqHere(), lastRunDry, lastRunDir);
+      if (!actDry) lastRunDir = ""; // the new batch's folder comes with its end (doRun)
+      lastRunReq = { ...req };
+      lastRunDry = actDry;
+      names.forEach(n => { runState[n] = { phase: "queued", dry: actDry }; });
     }
     // Where each device is: the backend's last event per device
     // (RunStatus.events, on a build that keeps them) fills the rows the
@@ -1578,10 +1644,15 @@ async function restoreRunFromBackend() {
       const ev = evs[n], cur = runState[n];
       if (ev && ev.phase && (!cur || cur.phase === "queued" || (ended(ev.phase) && !ended(cur.phase)))) {
         const c = cur || {};
-        runState[n] = { phase: ev.phase, message: ev.message || "", done: ev.done || 0, total: ev.total || 0, waitSec: ev.waitSec || 0, logPath: ev.logPath || (ended(ev.phase) && c.keptLog) || "", dry: actDry, keptLog: c.keptLog, realPending: c.realPending };
+        runState[n] = { phase: ev.phase, message: ev.message || "", done: ev.done || 0, total: ev.total || 0, waitSec: ev.waitSec || 0, logPath: ev.logPath || (ended(ev.phase) && c.keptLog) || "", dry: actDry, keptLog: c.keptLog, realPending: c.realPending, own: c.own };
       } else if (!cur) runState[n] = { phase: "queued", dry: actDry };
       else if (cur.dry == null) cur.dry = actDry;
     });
+    for (const n in early) {
+      const cur = runState[n], e = early[n];
+      if (cur && !isEnded(cur.phase)) runState[n] = { ...cur, phase: e.phase, message: e.message || "", logPath: e.logPath || cur.keptLog || "", done: e.done, total: e.total, waitSec: 0, finishedAt: e.finishedAt };
+    }
+    names.forEach(n => { if (runState[n] && ids[n]) runState[n].id = ids[n]; });
     if (!runTargets.length) runTargets = names.slice();
     // The overall ETA's command counts, from the request (a page reload
     // had left them empty: 計測中… for the rest of the batch).
@@ -1595,11 +1666,17 @@ async function restoreRunFromBackend() {
     // The run:done event may have reached the locked page already and
     // filled the table: then there is nothing to apply (and no second toast).
     // Not when rows carry a ⚡'s marks (RunDone.marks): the event alone
-    // did not bring those back.
-    const done = names.length && names.every(n => runState[n] && ["done", "error", "canceled"].includes(runState[n].phase));
+    // did not bring those back. Nor when the backend kept more rows than
+    // the batch's own (a ▶ over rows that stayed, RunRequest.keep).
+    const onPage = n => runState[n] && ["done", "error", "canceled"].includes(runState[n].phase);
+    const done = names.length && names.every(onPage) && (st.last.results || []).every(r => onPage(r.device));
     if (done && !(st.last.marks && Object.keys(st.last.marks).length)) { running = false; cancelling = false; return; }
     running = true; // applyRunDone applies once, to a running table
     lastRunDry = !!st.last.dryRun;
+    // ⇄ 作業前と比較 is the kept batch's (set again below when it is a
+    // 作業後 one): the run:done of a ↻ of an earlier batch's rows, reaching
+    // the locked page, had no way to know it was not the last batch's.
+    lastRunAfter = null;
     applyRunDone({ ...st.last, restored: true });
   }
 }
@@ -1618,7 +1695,11 @@ function saveUIState() {
     const tab = document.querySelector(".tab.active");
     sessionStorage.setItem(UI_STATE_KEY, JSON.stringify({
       tab: tab ? tab.id.replace("tab-", "") : "devices",
-      runStage, runSetSel: runSetSel === RUN_ADHOC ? "" : runSetSel, runDirect, lastRunDry,
+      // runAdHocSel: 今回だけ入力 was chosen (the typed commands themselves
+      // are not kept). On the lock screen the choice is still waiting in
+      // restoredAdHoc (a language switch there saves again, and used to
+      // drop it: review 2026-12-05).
+      runStage, runSetSel: runSetSel === RUN_ADHOC ? "" : runSetSel, runAdHocSel: runSetSel === RUN_ADHOC || restoredAdHoc, runDirect, lastRunDry,
       // A batch still running goes on in the backend; its progress keeps
       // arriving after the reload (and is checked again at unlock).
       running, cancelling, runStartMs,
@@ -1644,6 +1725,8 @@ function restoreUIState() {
     return pl && pl.tab && pl.tab !== "settings" ? pl.tab : null;
   }
   runStage = v.runStage || ""; runSetSel = v.runSetSel || ""; runDirect = !!v.runDirect;
+  restoredChoices = true;
+  restoredAdHoc = !!v.runAdHocSel;
   lastRunDry = !!v.lastRunDry;
   running = !!v.running; cancelling = !!v.cancelling;
   runStartMs = v.runStartMs || 0;
@@ -1652,6 +1735,12 @@ function restoreUIState() {
 // The tab to open after the next unlock (restored at page load, so a batch's
 // events arriving while the lock screen shows land in the restored table).
 let restoredTab = null;
+// コマンド: 今回だけ入力 was the choice before the reload (restoreUIState):
+// restoreRunFromBackend chooses it again with the commands the backend kept.
+let restoredAdHoc = false;
+// The toolbar's choices came back from the page's storage (a lock or a
+// language switch): restoreRunFromBackend leaves them as they are.
+let restoredChoices = false;
 
 async function refreshInventory() {
   INV = await App().GetInventory();

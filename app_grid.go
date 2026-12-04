@@ -80,7 +80,7 @@ func (a *App) SaveGridDraft(scope string, d model.GridDraft) error {
 		a.mu.Unlock()
 		return errVaultLocked
 	}
-	if gridDraftChanges(d) == 0 {
+	if gridDraftChanges(d) == 0 && !d.Moved {
 		delete(a.inv.GridDrafts, scope)
 	} else {
 		if a.inv.GridDrafts == nil {
@@ -167,6 +167,38 @@ func (a *App) GridDraftCounts() map[string]int {
 	return out
 }
 
+// GridDraftOrders lists the scopes whose draft is a new row order and
+// nothing else: no row to count, and still not saved (the badge says so).
+// A draft whose order is the stored one by now (a device deleted or the
+// list reordered elsewhere since) has nothing left to save: it is dropped
+// rather than listed, or the badge would stay with nothing behind it.
+func (a *App) GridDraftOrders() []string {
+	a.mu.Lock()
+	out := []string{}
+	if a.inv == nil {
+		a.mu.Unlock()
+		return out
+	}
+	dropped := false
+	for scope, d := range a.inv.GridDrafts {
+		if !d.Moved || gridDraftChanges(d) != 0 {
+			continue
+		}
+		if gridOrderDiffers(a.inv, d.Rows, nil) {
+			out = append(out, scope)
+		} else {
+			delete(a.inv.GridDrafts, scope)
+			dropped = true
+		}
+	}
+	a.mu.Unlock()
+	if dropped {
+		a.persistSoon()
+	}
+	sort.Strings(out)
+	return out
+}
+
 // GridApply is a save from the table. Mode "check" only reports; "all"
 // saves when nothing is wrong; "valid" saves the rows that are fine and
 // leaves the rest. Overwrite lists the rows (UID, or "del:"+ID for a
@@ -178,6 +210,11 @@ type GridApply struct {
 	Deleted   []model.GridRow `json:"deleted"`
 	Mode      string          `json:"mode"`
 	Overwrite []string        `json:"overwrite"`
+	// Moved: rows were moved in the table (Alt+↑↓, 「この並び順で確定」),
+	// so the row order is saved even with no row changed. Without it an
+	// unchanged table writes nothing — and never puts its (possibly stale)
+	// order over one set elsewhere.
+	Moved bool `json:"moved,omitempty"`
 }
 
 // GridConflict is a row whose device changed (or went) elsewhere meanwhile.
@@ -207,6 +244,9 @@ type GridReport struct {
 	Changed   int                          `json:"changed"`
 	Deleted   int                          `json:"deleted"`
 	Applied   bool                         `json:"applied"`
+	// Reordered: the table's rows were moved (GridApply.Moved) and their
+	// order differs from the stored one, so a save writes the order.
+	Reordered bool `json:"reordered"`
 	// Saved are the rows written, as they now read (new rows with their ID).
 	Saved map[string]model.GridRow `json:"saved"`
 	// SavedDeletes are the IDs of the devices deleted.
@@ -274,6 +314,33 @@ func (a *App) ApplyGrid(req GridApply) (*GridReport, error) {
 	}
 	stopped = stop
 	return rep, nil
+}
+
+// gridOrderDiffers reports whether the table's rows (those of stored
+// devices that stay) stand in another order than the devices are stored in.
+func gridOrderDiffers(inv *model.Inventory, rows []model.GridRow, deleting map[string]bool) bool {
+	stored := map[string]bool{}
+	for _, d := range inv.Devices {
+		stored[d.ID] = true
+	}
+	in := map[string]bool{}
+	var want []string
+	for _, r := range rows {
+		if r.ID != "" && stored[r.ID] && !deleting[r.ID] && !in[r.ID] {
+			in[r.ID] = true
+			want = append(want, r.ID)
+		}
+	}
+	k := 0
+	for _, d := range inv.Devices {
+		if in[d.ID] {
+			if want[k] != d.ID {
+				return true
+			}
+			k++
+		}
+	}
+	return false
 }
 
 func cloneSchedules(in []schedule.Schedule) []schedule.Schedule {
@@ -490,6 +557,7 @@ func planGrid(inv *model.Inventory, req GridApply) (*GridReport, []model.Device,
 		}
 	}
 	rep.Deleted = len(deleting)
+	rep.Reordered = req.Moved && gridOrderDiffers(inv, req.Rows, deleting)
 	ok := len(rep.Errors) == 0 && len(rep.Conflicts) == 0
 	if req.Mode == "check" || (req.Mode == "all" && !ok) || (req.Mode != "all" && req.Mode != "valid") {
 		return rep, nil, nil
@@ -543,7 +611,9 @@ func planGrid(inv *model.Inventory, req GridApply) (*GridReport, []model.Device,
 		rep.Saved[c.row.UID] = model.GridRow{UID: c.row.UID, ID: d.ID, Base: cells, Cells: copyCells(cells)}
 		saved++
 	}
-	if saved == 0 && len(deleting) == 0 {
+	// Nothing to write — unless the rows were moved: the order alone is
+	// saved too (review 2026-12-05; 「この並び順で確定」 said it would be).
+	if saved == 0 && len(deleting) == 0 && !rep.Reordered {
 		return rep, nil, nil
 	}
 	// New devices go in right after the table's last stored one (not at the

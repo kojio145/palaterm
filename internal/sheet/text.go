@@ -1,11 +1,13 @@
 package sheet
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/csv"
 	"errors"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -148,7 +150,7 @@ func decodeBytes(raw []byte, kind string, hadBOM bool) string {
 // readDelimited parses CSV or TSV. The delimiter is whichever of tab and
 // comma dominates the first lines; Excel's "sep=;" first line is honoured.
 func readDelimited(text string) (*Book, error) {
-	comma := ','
+	comma, line := ',', 1 // line: the file line the next record begins on
 	first, rest, _ := strings.Cut(text, "\n")
 	first = strings.TrimRight(first, "\r")
 	// Excel writes one ASCII character after "sep=": counted in bytes, so a
@@ -156,7 +158,7 @@ func readDelimited(text string) (*Book, error) {
 	if strings.HasPrefix(strings.ToLower(first), "sep=") && len(first) == 5 {
 		r, _ := utf8.DecodeRuneInString(first[4:])
 		if r != '"' && r != '\r' && r != '\n' && r != utf8.RuneError {
-			comma, text = r, rest
+			comma, text, line = r, rest, 2
 		}
 	} else if guessTab(text) {
 		comma = '\t'
@@ -172,7 +174,20 @@ func readDelimited(text string) (*Book, error) {
 	cr.Comma = comma
 	cr.LazyQuotes = true
 	cr.FieldsPerRecord = -1
-	row := 0
+	put := func(row int, rec []string) {
+		for c, v := range rec {
+			sb.set(row, c, v)
+		}
+		if len(rec) > maxGridCols {
+			sb.clipped = true
+		}
+	}
+	// The record over several lines whose quotes do not add up (see
+	// lineReader): the file lines of those read line by line, and of those
+	// left as read.
+	lr := newLineReader(comma)
+	var perLine, kept []int
+	row, want, seen := 0, 0, false
 	for row < maxGridRows {
 		off := cr.InputOffset()
 		rec, err := cr.Read()
@@ -188,19 +203,171 @@ func readDelimited(text string) (*Book, error) {
 			row = splitLines(sb, text[min(int(off), len(text)):], comma, row)
 			break
 		}
-		for c, v := range rec {
-			sb.set(row, c, v)
+		end := min(int(cr.InputOffset()), len(text))
+		src := text[min(int(off), end):end]
+		blank, body := recordBody(src)
+		var lines [][]string
+		if strings.IndexByte(body, '\n') >= 0 && !lr.wellFormed(body) {
+			// want is 0 for the first record: nothing to tell its lines by.
+			if lines = lr.lines(body, want); lines != nil {
+				perLine = append(perLine, line+blank)
+			} else {
+				kept = append(kept, line+blank)
+			}
 		}
-		if len(rec) > maxGridCols {
-			sb.clipped = true
+		line += strings.Count(src, "\n")
+		if !seen {
+			seen, want = true, len(rec)
 		}
-		row++
+		if lines == nil {
+			put(row, rec)
+			row++
+			continue
+		}
+		for _, l := range lines {
+			if row >= maxGridRows {
+				break
+			}
+			put(row, l)
+			row++
+		}
+	}
+	if len(perLine) > 0 {
+		b.warn("引用符の閉じていないセルがあり、行ごとに読みました（%s）", fileLines(perLine))
+	}
+	if len(kept) > 0 {
+		b.warn("引用符の合わないセルが複数行にまたがっています。内容を確かめてください（%s）", fileLines(kept))
 	}
 	if row >= maxGridRows {
 		sb.clipped = true
 	}
 	sb.finish(b)
 	return b, nil
+}
+
+// recordBody is the text of one record as encoding/csv consumed it, without
+// the empty lines skipped before it (blank, their number) and without its
+// own line end.
+func recordBody(src string) (blank int, body string) {
+	for {
+		if strings.HasPrefix(src, "\n") {
+			src = src[1:]
+		} else if strings.HasPrefix(src, "\r\n") {
+			src = src[2:]
+		} else {
+			break
+		}
+		blank++
+	}
+	return blank, strings.TrimSuffix(strings.TrimSuffix(src, "\n"), "\r")
+}
+
+// fileLines words the file lines of a warning: "3 行目", "3, 8 行目",
+// "3, 8, 9 行目 ほか 4 行".
+func fileLines(lines []int) string {
+	const show = 3
+	var sb strings.Builder
+	for i, n := range lines[:min(len(lines), show)] {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(strconv.Itoa(n))
+	}
+	sb.WriteString(" 行目")
+	if len(lines) > show {
+		sb.WriteString(" ほか " + strconv.Itoa(len(lines)-show) + " 行")
+	}
+	return sb.String()
+}
+
+// lineReader looks again at a record that encoding/csv, with LazyQuotes,
+// read over several lines of the file. LazyQuotes is what reads the files
+// of systems that never escape a quote, and it is kept for every record;
+// but a cell that begins with a quote and is not closed where it should be
+// (`"core" switch`) is then read on to the next quote followed by a
+// delimiter, lines below included: the devices on those lines are gone and
+// one takes another's password. So, for such a record only:
+//
+//   - read strictly it is one record: a proper cell with line breaks, kept
+//     as it is (wellFormed);
+//   - else, when every line of it is a row of the list by itself — as many
+//     cells as the first record, read lazily or, failing that, split on the
+//     delimiter with the quotes left as text — the lines are the rows
+//     (lines);
+//   - else it is left as LazyQuotes read it: a note with line breaks and
+//     bare quotes, most likely.
+//
+// The record's text is gone over once for each, by two readers kept for
+// the whole file (their input is swapped under them: encoding/csv keeps
+// nothing from one record to the next, and a bufio.Reader of the default
+// size is taken as its buffer as it is), so a list of many such records
+// allocates little more than its cells.
+type lineReader struct {
+	sep          string
+	sr           strings.Reader
+	br           *bufio.Reader
+	strict, lazy *csv.Reader
+}
+
+func newLineReader(comma rune) *lineReader {
+	lr := &lineReader{sep: string(comma)}
+	lr.br = bufio.NewReader(&lr.sr)
+	lr.strict, lr.lazy = csv.NewReader(lr.br), csv.NewReader(lr.br)
+	for _, cr := range []*csv.Reader{lr.strict, lr.lazy} {
+		cr.Comma = comma
+		cr.FieldsPerRecord = -1
+	}
+	lr.lazy.LazyQuotes = true
+	lr.strict.ReuseRecord = true
+	return lr
+}
+
+// read reads the first record of s with cr.
+func (lr *lineReader) read(cr *csv.Reader, s string) ([]string, error) {
+	lr.sr.Reset(s)
+	lr.br.Reset(&lr.sr)
+	return cr.Read()
+}
+
+// wellFormed reports whether body, a record's text, reads without
+// LazyQuotes.
+func (lr *lineReader) wellFormed(body string) bool {
+	_, err := lr.read(lr.strict, body)
+	return err == nil
+}
+
+// lines reads each line of body as a record of its own; nil unless every
+// one of them has want cells (and want is more than one: a single column
+// tells nothing).
+func (lr *lineReader) lines(body string, want int) [][]string {
+	if want < 2 {
+		return nil
+	}
+	var out [][]string
+	for len(body) > 0 {
+		line, rest, _ := strings.Cut(body, "\n")
+		body = rest
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		var rec []string
+		if strings.IndexByte(line, '"') >= 0 {
+			if r, err := lr.read(lr.lazy, line); err == nil && len(r) == want {
+				rec = r
+			}
+		}
+		if rec == nil {
+			// No quote in it, or the quotes do not give a row: the
+			// delimiters alone, the quotes left as text.
+			if strings.Count(line, lr.sep)+1 != want {
+				return nil
+			}
+			rec = strings.Split(line, lr.sep)
+		}
+		out = append(out, rec)
+	}
+	return out
 }
 
 func guessTab(text string) bool {

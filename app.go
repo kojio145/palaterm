@@ -2097,6 +2097,9 @@ func (a *App) saveDeviceGroup(g model.DeviceGroup, create bool) error {
 	if model.ReservedName(g.Name) {
 		return errors.New(model.ReservedNameMsg)
 	}
+	if err := g.ValidateCreds(); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	if a.inv == nil {
 		a.mu.Unlock()
@@ -2713,6 +2716,15 @@ type RunRequest struct {
 	// keeps is the last batch with these rows over it (keptRunDone), not
 	// these rows alone. The run itself is the same.
 	Merge bool `json:"merge,omitempty"`
+	// Keep: a ▶ over rows that stay on the run table (状態: エラー, then ▶
+	// for the failed rows) — what GetRunStatus keeps is this batch with
+	// the last batch's other rows under it, each failed one with the
+	// batch it failed in (keptRunDone). The run itself is the same.
+	Keep bool `json:"keep,omitempty"`
+	// IDs: the device ID behind each name of the batch, set by the
+	// backend when the batch starts (whatever the page sent): the run
+	// tab ties its rows to them (RunDone.IDs).
+	IDs map[string]string `json:"ids,omitempty"`
 }
 
 // AdHocSetName names the commands typed in the run tab for one run (in the
@@ -2740,6 +2752,12 @@ type RunDone struct {
 	// Marks: the rows a ⚡ left over a real batch, in the copy GetRunStatus
 	// keeps (keptRunDone); never in the run:done event.
 	Marks map[string]RunRowMark `json:"marks,omitempty"`
+	// IDs: the device ID behind each row's name, as the batch that ran
+	// the row knew it. The run tab re-runs a row (↻, 鍵を許可して再実行)
+	// only on that device: a failed row's device renamed and another
+	// device given its name used to get the batch's commands (review
+	// 2026-12-05).
+	IDs map[string]string `json:"ids,omitempty"`
 }
 
 // RunWith runs with the full set of per-run choices (stage, dry run, group,
@@ -3016,8 +3034,10 @@ func (a *App) execBatch(ctx context.Context, cancel context.CancelFunc, snap *mo
 	// The lock screen's counts (GetRunCounts) follow the batch's events.
 	a.mu.Lock()
 	a.runProg, a.runSeen, a.runLast = runCounts{Running: true, Total: len(snap.Devices)}, nil, nil
+	ids := runRowIDs(snap)
 	if sched == "" {
 		r := req
+		r.IDs = ids
 		a.runReq = &r
 	}
 	a.mu.Unlock()
@@ -3056,7 +3076,9 @@ func (a *App) execBatch(ctx context.Context, cancel context.CancelFunc, snap *mo
 	a.runLast = nil // the results say it all now (RunDone)
 	if sched == "" {
 		r := req
+		r.IDs = ids
 		done.Request = &r
+		done.IDs = ids
 		a.lastDone = keptRunDone(a.lastDone, done, req)
 	}
 	a.mu.Unlock()
@@ -4422,7 +4444,7 @@ const termEventClearHostKey = "PALATERM clear-hostkey"
 // appVersion is recorded in bundle manifests. The About screen has its own
 // copy (APP_VERSION in frontend/dist/app.js) and the exe resource lives in
 // build/windows/winres.json — bump all three together.
-const appVersion = "1.10.11"
+const appVersion = "1.10.12"
 
 // FileImport is what reading one command-set or OS-profile file did. When a
 // set / profile of that name is already there (and differs), nothing was

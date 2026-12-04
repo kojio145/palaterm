@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"regexp/syntax"
 	"strings"
@@ -17,6 +18,30 @@ func CheckCommandText(s string) error {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
 			return fmt.Errorf("制御文字（改行・タブなど）が含まれています: %q", s)
+		}
+	}
+	return nil
+}
+
+// A secret typed to a device at login (a password, an enable password, a
+// key passphrase) is sent as it is, followed by Enter: a line break inside
+// it ends the line there, and what follows goes to the device as a line of
+// its own — a command, on a Telnet, serial or jump-host login.
+
+// TrimSecret drops the line breaks at the end of a secret: what an Excel
+// cell or a copied line leaves there. Blanks are kept — a password may
+// begin or end with one.
+func TrimSecret(s string) string { return strings.TrimRight(s, "\r\n") }
+
+// SecretTextMsg is CheckSecretText's message, after the field's name.
+const SecretTextMsg = "改行・制御文字は使えません"
+
+// CheckSecretText refuses a secret with a control character. Unlike
+// CheckCommandText the message never shows the value.
+func CheckSecretText(s string) error {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return errors.New(SecretTextMsg)
 		}
 	}
 	return nil

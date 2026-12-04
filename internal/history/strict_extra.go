@@ -421,10 +421,43 @@ func configSectionIdx(lines []string) ([]int, int) {
 	var cur *listing
 	sawPrompt := false
 	junosCtx := false // inside "[edit interfaces …]": a bare show lists that subtree
+	// Lines of a listing that only look like a prompt (review 2026-12-05
+	// P-2). A listing typed at a named prompt ("lab-sw1#show running-
+	// config") is not ended by Yamaha's bare "# word" / "> word": that is
+	// a line of the listing (a banner's "# lab device"), and it used to
+	// cut everything after it out of the comparison. Inside a multi-line
+	// banner no line is a prompt, bar one that carries the name the
+	// listing was typed at (a banner that never closes must not swallow
+	// the rest of the log). Outside a listing (a configuration saved to a
+	// file) a banner's text is not Yamaha's prompt either. A listing typed
+	// at Yamaha's own prompt is read as before.
+	curName := ""   // the name in the prompt the open listing was typed at ("": Yamaha's bare prompt)
+	bannerEnd := "" // the delimiter of the banner that is open
 	for li, l := range lines {
-		if m := promptParts(strings.TrimRight(l, " \t")); m != nil {
+		t := strings.TrimRight(l, " \t")
+		m := promptLine.FindStringSubmatch(t)
+		named := m != nil
+		switch {
+		case m == nil && bannerEnd == "" && (cur == nil || curName == ""):
+			m = yamahaPrompt.FindStringSubmatch(t)
+		case m != nil && bannerEnd != "" && cur != nil && promptName(m[1]) != curName:
+			m, named = nil, false
+		}
+		if m == nil && (cur == nil || curName != "") {
+			if bannerEnd != "" {
+				if strings.Contains(l, bannerEnd) {
+					bannerEnd = ""
+				}
+			} else if _, d, ok := bannerBlock(l); ok {
+				bannerEnd = d
+			}
+		}
+		if m != nil {
 			sawPrompt = true
-			cur = nil
+			cur, curName, bannerEnd = nil, "", ""
+			if named {
+				curName = promptName(m[1])
+			}
 			if cmd := strings.TrimSpace(m[2]); showConfig.MatchString(cmd) {
 				// A bare "show" (or FortiGate's "show full-configuration")
 				// typed inside a context lists that context only. Other gear

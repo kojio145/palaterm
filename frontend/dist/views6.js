@@ -954,6 +954,7 @@ async function liPreview() {
     imp.stamp = p.stamp;
     if (stale && (Object.keys(imp.decisions).length || imp.deleteIds.length)) {
       imp.decisions = {}; imp.deleteIds = [];
+      imp.staleN = (imp.staleN || 0) + 1;
       imp.notice = t("元の一覧（ファイルまたは変換ルール）が変わったため、行ごとの選択と削除の指定を取り消しました。選び直してください");
       return liPreview();
     }
@@ -1062,7 +1063,7 @@ function liRenderImport(root) {
       <select data-choice="${row.id}:${esc(c.key)}" data-guard-skip>
         <option value="keep" ${ch ? "" : "selected"}>${esc(t("PalaTerm の値を残す"))}</option>
         <option value="file" ${ch ? "selected" : ""}>${esc(t("ファイルの値にする"))}</option></select></div>
-      ${ch && c.cur && /^(host|bastion\d+Host)$/.test(c.key) ? `<div class="li-hostnote">${esc(t("⚠ 接続先が変わります。保存してあるパスワードで新しい接続先にログインします。別の機器になっていないか確かめてください"))}</div>` : ""}`;
+      ${liMovesHost(c) ? `<div class="li-hostnote">${esc(t("⚠ 接続先が変わります。保存してあるパスワードで新しい接続先にログインします。別の機器になっていないか確かめてください"))}</div>` : ""}`;
   };
   const summary = row => {
     const vals = (row.cells || []).filter(c => c.key !== "name" && c.key !== "host" && c.key !== "site" && c.file).slice(0, 5)
@@ -1215,15 +1216,49 @@ function liWireImport(root) {
     renderListImport();
   });
   const ap = q("#li-apply");
+  // One import at a time: a second press while the first waits for the
+  // preview, asks or writes does nothing.
   if (ap) ap.onclick = async () => {
+    if (imp.applying) return;
+    imp.applying = true;
+    try { await apply(); } finally { imp.applying = false; }
+  };
+  const apply = async () => {
+    // The preview being worked out again (a choice or a link just changed):
+    // the question below is asked of the preview that fits the choices the
+    // import is made with, so it waits for that one — asked of the one on
+    // screen, a row just set to take the file's address went in unasked.
+    // While waiting, the list may turn out to have changed (the file
+    // exported again, the rule edited): the preview is another one then,
+    // and the choices made on the old one are cancelled (liPreview). Nothing
+    // is imported on a preview nobody has seen; the page shows the new one.
+    const stamp0 = imp.stamp, stale0 = imp.staleN || 0;
+    if (imp.busy && !(await liPreviewSettled(imp))) return;
     const pv = imp.preview;
+    if (LI.imp !== imp || !pv || !pv.plan) return; // the preview failed: the page says why
+    if (imp.stamp !== stamp0 || (imp.staleN || 0) !== stale0) {
+      toast(t("元の一覧が変わりました。内容を確かめてから、もう一度「取り込む」を押してください"), "warn");
+      return;
+    }
+    const now = document.getElementById("li-apply");
+    if (!now || now.disabled) { toast(t("取り込む行がなくなりました"), "warn"); return; }
+    const lock = on => { const b = document.getElementById("li-apply"); if (b) b.disabled = on; };
     const asks = pv.plan.rows.filter(r => r.status === "ask").length;
-    // Both questions when both apply: ticking a deletion must not let the
-    // rows to check go in unasked.
-    if (asks && !(await uiConfirm({ title: t("要確認の行があります"), message: esc(t("要確認の行が {n} 行あります。表示されている選択のとおりに取り込みますか？", { n: asks })), okLabel: t("取り込む") }))) return;
-    if (imp.deleteIds.length && !(await uiConfirm({ title: t("機器を削除"), message: esc(t("このファイルに無い機器 {n} 台を削除します。よろしいですか？", { n: imp.deleteIds.length })), okLabel: t("削除して取り込む"), danger: true }))) return;
+    // Everything to ask about, in one question: rows to check, deletions
+    // (ticking one must not let the rows to check go in unasked), and
+    // existing devices moved to another address — the import group defaults
+    // to the rule's last one, so another site's list chosen by mistake
+    // rewrote same-named devices' hosts and passwords with no question
+    // (review 2026-12-05 P-4).
+    const moved = liHostChanges(pv.plan);
+    const qs = [];
+    if (moved.length) qs.push({ title: t("接続先が変わる機器があります"), okLabel: t("取り込む"), danger: true, html: liHostChangeNote(moved, imp.group.trim()) });
+    if (asks) qs.push({ title: t("要確認の行があります"), okLabel: t("取り込む"), danger: false, html: esc(t("要確認の行が {n} 行あります。表示されている選択のとおりに取り込みますか？", { n: asks })) });
+    if (imp.deleteIds.length) qs.push({ title: t("機器を削除"), okLabel: t("削除して取り込む"), danger: true, html: esc(t("このファイルに無い機器 {n} 台を削除します。よろしいですか？", { n: imp.deleteIds.length })) });
+    if (qs.length === 1 && !(await uiConfirm({ title: qs[0].title, message: qs[0].html, okLabel: qs[0].okLabel, danger: qs[0].danger }))) return;
+    if (qs.length > 1 && !(await uiConfirm({ title: t("取り込みの確認"), message: qs.map(x => x.html).join("<br><br>"), okLabel: qs[qs.length - 1].okLabel, danger: true }))) return;
     try {
-      ap.disabled = true;
+      lock(true);
       const res = await App().ApplyListImport({ path: imp.path, ruleId: imp.ruleId, group: imp.group, newGroup: imp.newGroup, decisions: imp.decisions, deleteIds: imp.deleteIds, stamp: pv.stamp });
       await refreshInventory();
       const group = imp.group.trim();
@@ -1244,7 +1279,7 @@ function liWireImport(root) {
       deviceView = { mode: "list", group };
       switchTab("devices");
     } catch (e) {
-      ap.disabled = false;
+      lock(false);
       toast(t("取り込み失敗") + ": " + terr(e), "err");
       // The file or the rule changed: show what it is now.
       if (String(e).includes("プレビューのあとで変わりました")) liPreview();
@@ -1253,6 +1288,40 @@ function liWireImport(root) {
   // The same 取り込む at the top right, where every page has its main button.
   const apTop = q("#li-apply-top");
   if (apTop && ap) apTop.onclick = () => ap.click();
+}
+
+// liPreviewSettled waits until the import's preview has been worked out
+// with its present choices; false when the import was left meanwhile.
+async function liPreviewSettled(imp) {
+  while (imp.busy && LI.imp === imp) await new Promise(r => setTimeout(r, 50));
+  return LI.imp === imp;
+}
+
+// liMovesHost: the cell, as chosen, moves an existing device (or one of
+// its jump hosts) to another address — what the preview marks
+// 「⚠ 接続先が変わります」.
+function liMovesHost(c) { return c.choice === "file" && !!c.cur && /^(host|bastion\d+Host)$/.test(c.key); }
+// liHostChanges lists the plan's rows that an import writes and that move
+// their device's address: [{ name, cells }].
+function liHostChanges(plan) {
+  const out = [];
+  for (const r of (plan && plan.rows) || []) {
+    if (!["upd", "ask"].includes(r.status) || r.link === "skip" || r.link === "new" || (r.errors || []).length) continue;
+    const cells = (r.cells || []).filter(liMovesHost);
+    if (cells.length) out.push({ name: r.name || "", cells });
+  }
+  return out;
+}
+// liHostChangeNote words them for the question before the import: how
+// many, the group, and the first few as "name: old → new". No password is
+// shown.
+function liHostChangeNote(moved, group) {
+  const SHOW = 5;
+  const lines = moved.slice(0, SHOW).map(m => `<b>${esc(m.name || t("（名前なし）"))}</b>: ` + m.cells.map(c =>
+    (c.key === "host" ? "" : esc(liFieldLabel(c.key)) + " ") + `${esc(c.cur)} → ${esc(c.file || t("（空）"))}`).join(t(" ／ ")));
+  if (moved.length > SHOW) lines.push(esc(t("ほか {n} 台", { n: moved.length - SHOW })));
+  return esc(t("グループ「{g}」の既存の機器 {n} 台の接続先が、このファイルの値に変わります。別の拠点の一覧ではないか確かめてください。", { g: group, n: moved.length }))
+    + `<br><span style="font-size:13px">${lines.join("<br>")}</span>`;
 }
 
 // liPickDevice asks which device of the group a row stands for: a list

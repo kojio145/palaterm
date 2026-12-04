@@ -1104,6 +1104,8 @@ function renderRun() {
     const dev = devById(b.dataset.hk);
     if (!dev) return;
     const n = dev.name;
+    // The row is another device's (runRowOther): this device's key stays.
+    if (runRowOtherStop(n)) return;
     // A row a ⚡ left is checked again, not run for real (review
     // 2026-12-04 S-1): the button says which.
     const p = rerunPlan([n]);
@@ -1114,7 +1116,7 @@ function renderRun() {
       danger: true,
     });
     if (!ok) return;
-    if (p.batch.length && (await confirmRerun(p.batch)) === false) return;
+    if (p.batch.length && (await confirmRerun(p.batch, "", p.own)) === false) return;
     try { await App().ClearHostKeys(dev.id); rerunOneAfterKey(n); }
     catch (e) { toast(terr(e), "err"); }
   });
@@ -1123,13 +1125,13 @@ function renderRun() {
   // it). Forget the hop's pin after a confirmation, then re-run this device.
   root.querySelectorAll("[data-hopkey]").forEach(b => b.onclick = async () => {
     const dev = devById(b.dataset.hopkey);
-    if (!dev) return;
+    if (!dev || runRowOtherStop(dev.name)) return;
     const st = runState[dev.name] || {};
     if (!(await forgetHopKeys(dev, st.message || ""))) return;
     // A ⚡ row is checked again, a batch row repeats the batch (review
     // 2026-12-04 S-1).
     const p = rerunPlan([dev.name]);
-    if (p.batch.length && (await confirmRerun(p.batch)) === false) return;
+    if (p.batch.length && (await confirmRerun(p.batch, "", p.own)) === false) return;
     rerunOneAfterKey(dev.name);
   });
   // ⚡ on a row: a dry run of this one device, the checkboxes untouched (a
@@ -1515,10 +1517,11 @@ function showRunMessage(name) {
   const hk = node.querySelector("#rm-hopkey");
   if (hk) hk.onclick = async () => {
     closeModal();
+    if (runRowOtherStop(dev.name)) return;
     if (!(await forgetHopKeys(dev, st.message || ""))) return;
     // As the row's own button (review 2026-12-04 S-1).
     const p = rerunPlan([dev.name]);
-    if (p.batch.length && (await confirmRerun(p.batch)) === false) return;
+    if (p.batch.length && (await confirmRerun(p.batch, "", p.own)) === false) return;
     rerunOneAfterKey(dev.name);
   };
 }
@@ -1662,13 +1665,19 @@ async function startRun(dryRun) {
     // Nothing is sent and nothing is written: no question unless the run
     // is narrowed (a filter) or routed differently (踏み台を使わない).
     if (!runFilterActive() && !runDirect) { doRun(targets, true, false, keepRows, asked); return; }
+    // The failed rows of this group's real batch, checked from the toolbar
+    // (状態: エラー, then ⚡): as a row's ⚡ — the batch stays the one ↻
+    // repeats, and a row that passes still owes its commands (review
+    // 2026-12-05: it read 完了 and ↻ was gone, the commands never run).
+    const overBatch = keepRows && !lastRunDry && !!lastRunReqHere();
     const ok = await uiConfirm({
       title: t("接続確認のみ"),
       message: t("{s}<b>{n} 台</b>に接続してログインまで確認します。<br>コマンドは送らず、ログも残しません。よろしいですか？", { s: scope, n: targets.length }) + directNote(asked.direct, targets),
       okLabel: t("⚡ 接続確認"),
     });
     if (!ok) return;
-    doRun(targets, true, false, keepRows, asked);
+    if (overBatch) rerunAsCheck(targets, asked);
+    else doRun(targets, true, false, keepRows, asked);
     return;
   }
   // 変数 (fillrule.js): each device's commands with its values in are
@@ -1814,22 +1823,25 @@ function reqCommandCount(req, d) {
 // the toolbar shows now), spelled out in its confirmation.
 // names: the devices re-run, for the own-jump-host warning (it counted
 // none without them, review 2026-11-23).
-function rerunDetail(names) {
+// own: the earlier batch these rows failed in (rerunPlan), when it is not
+// the last one.
+function rerunDetail(names, own) {
   // Only said of a re-run of this group's batch (rerunPlan): the request
   // it repeats is the one shown (review 2026-12-04 S-2).
-  const r = lastRunReqHere() || {};
+  const r = (own ? runOwnHere(own) : lastRunReqHere()) || {};
+  const dir = own ? own.dir : lastRunDir;
   if (lastRunDry) return `<br><span class="muted" style="font-size:12px">${esc(t("前回と同じく接続確認のみです（コマンドは送りません）"))}</span>` + directNote(r.direct, names);
   const cmds = r.adHoc && r.adHoc.length ? t("今回だけ入力: {s}", { s: r.adHoc.map(c => c.text).join(" / ") })
     : r.commandSet ? t("{s}（今回のみ）", { s: r.commandSet }) : t("機器ごとの設定どおり");
-  const dirNote = lastRunDir ? `<br><span class="muted" style="font-size:12px">${esc(t("ログは前回と同じフォルダに保存します: {d}", { d: lastRunDir }))}</span>` : "";
-  return `<br><span class="muted" style="font-size:12px">${esc(t("前回と同じ内容で実行します — コマンド: {c}", { c: cmds }))}${r.stage ? esc(" ／ " + t("作業タイミング: {s}", { s: stageLabel(r.stage) })) : ""}</span>` + dirNote + directNote(r.direct, names);
+  const dirNote = dir ? `<br><span class="muted" style="font-size:12px">${esc(t("ログは前回と同じフォルダに保存します: {d}", { d: dir }))}</span>` : "";
+  return `<br><span class="muted" style="font-size:12px">${esc(own ? t("失敗したときと同じ内容で実行します — コマンド: {c}", { c: cmds }) : t("前回と同じ内容で実行します — コマンド: {c}", { c: cmds }))}${r.stage ? esc(t(" ／ ") + t("作業タイミング: {s}", { s: stageLabel(r.stage) })) : ""}</span>` + dirNote + directNote(r.direct, names);
 }
 
 // A re-run passes the same change warning a first run does. Only for the
 // batch rows of rerunPlan (a re-run of this group's batch); extra: more
 // notes for the warning (the ⚡ rows left out, the rows a filter hides).
-async function confirmRerun(names, extra = "") {
-  const base = lastRunReqHere();
+async function confirmRerun(names, extra = "", own) {
+  const base = own ? runOwnHere(own) : lastRunReqHere();
   if (lastRunDry || !base) return null; // 接続確認のみ (or no batch here): nothing is sent
   const req = { ...base, names };
   const warnings = await App().CheckDangerousCommands(req).catch(() => []);
@@ -1837,7 +1849,7 @@ async function confirmRerun(names, extra = "") {
     const scope = runGroupSel ? t("グループ「<b>{g}</b>」の ", { g: esc(runGroupLabel()) }) : "";
     // What the re-run sends (the batch's set, stage, folder, route), as the
     // plain question says it.
-    return dangerConfirm(warnings, names.length, scope, req.stage, rerunDetail(names) + extra);
+    return dangerConfirm(warnings, names.length, scope, req.stage, rerunDetail(names, own) + extra);
   }
   return null; // nothing to warn about: the caller asks its own question
 }
@@ -1846,11 +1858,75 @@ async function confirmRerun(names, extra = "") {
 // run: a group switch, or a ⚡ in a group with no batch, never sends one
 // group's batch to another group's devices of the same name (review
 // 2026-12-04 S-2). null: no batch to repeat here.
-function lastRunReqHere() {
-  const r = lastRunReq;
+function lastRunReqHere() { return runReqHere(lastRunReq); }
+function runReqHere(r) {
   if (!r || !runGroupSel) return null;
   if ((r.group || "") !== runGroupName() || !!r.ungrouped !== (runGroupSel === RUN_UNGROUPED)) return null;
   return r;
+}
+// A row of an earlier batch than the last one (review 2026-12-05): the
+// failed rows a narrowed ▶ left on the table (状態: エラー, some boxes off,
+// then ▶ with another set or stage) used to be re-run by ↻ with the new
+// batch's commands. Such a row carries own = { req, dir, seq }: the request
+// and the folder of the real batch it failed (or was cut off) in, and that
+// batch's number among the earlier ones (the newest has the highest). ↻
+// and 鍵を許可して再実行 repeat that batch for it — never the last one.
+// req is null when no real batch of this group is known for the row: it is
+// not re-run for real at all. The backend keeps the same per row
+// (RunRowMark.Req / Dir / Seq) for an unlock or a language switch.
+// runOwnHere: own's request while it is this group's, else null.
+function runOwnHere(own) { return own ? runReqHere(own.req) : null; }
+// Two requests are the same batch: the same commands, stage and route.
+function runSameBatch(a, b) {
+  const cmds = r => JSON.stringify((r.adHoc || []).map(c => [c.text, c.pauseSec || 0, c.serialSec || 0]));
+  return !!a && !!b && (a.stage || "") === (b.stage || "") && (a.commandSet || "") === (b.commandSet || "") && !!a.direct === !!b.direct && cmds(a) === cmds(b);
+}
+// A row is the device it ran on (row.id, the device's ID when the row's
+// run started — the backend keeps it too, RunDone.IDs): true when the
+// device of that name in the group is another one now. A failed row's
+// device renamed, and another device given its name, used to get the
+// batch's commands from ↻ (review 2026-12-05). Such a row is not re-run:
+// it counts with the rows whose device is not found. A row without an ID
+// (results an older build kept) is matched by name, as before.
+function runRowOther(n) {
+  const s = runState[n], d = runDev(n);
+  return !!(s && s.id && d && d.id && d.id !== s.id);
+}
+// The buttons of such a row (its key's 許可して再実行) say the device is not
+// found, as ↻ does, and do nothing: true when the row is another device's.
+function runRowOtherStop(n) {
+  if (!runRowOther(n)) return false;
+  toast(t("再実行する {n} 台が、このグループに見つかりません（名前の変更・別グループへの移動・削除など）。▶ から実行してください", { n: 1 }), "warn");
+  return true;
+}
+// run:done events applied so far: restoreRunFromBackend tells by it that
+// the batch ended while its question to the backend was on the way.
+let runDoneSeen = 0;
+// The earlier batch a ↻ going now repeats (null: the last batch, a check,
+// or no re-run): its end leaves 📂 / ⇄ and the last batch's folder alone.
+let runOwn = null;
+// A new batch starts over rows that stay on the table (targets: the rows
+// it takes; prevReq / prevDry / prevDir: the batch until now, prevReq only
+// when it is this group's).
+function runBatchOver(targets, dryRun, prevReq, prevDry, prevDir) {
+  const going = new Set(targets);
+  let seq = 0;
+  for (const k in runState) {
+    const s = runState[k];
+    if (!s) continue;
+    if (s.realPending) {
+      // Rows of an earlier batch owe the new one nothing. A row left out
+      // of it keeps its ⚡ result, but no longer says ↻ runs its commands
+      // (review 2026-12-04 3rd B).
+      const message = s.message === t("接続・ログイン OK・コマンドはまだ実行していません（↻ で実行）") ? t("接続・ログイン OK（コマンドは送っていません）") : s.message;
+      runState[k] = { ...s, realPending: false, message, own: undefined };
+    } else if (!dryRun && !going.has(k) && !s.dry && !s.own && !s.unknown && ["error", "canceled"].includes(s.phase)) {
+      // A failed row the new real batch leaves out: it stays a row of the
+      // batch it failed in.
+      if (!seq) seq = 1 + Math.max(0, ...Object.values(runState).map(x => (x && x.own && x.own.seq) || 0));
+      runState[k] = { ...s, own: prevReq && !prevDry ? { req: prevReq, dir: prevDir || "", seq } : { req: null, dir: "", seq: 0 } };
+    }
+  }
 }
 // How a re-run of rows goes (review 2026-12-04 S-1): a row a row's ⚡ left
 // (its dry mark, while the batch itself was not a check) is checked again
@@ -1858,24 +1934,51 @@ function lastRunReqHere() {
 // check: rows to check again; batch: rows to re-run with the batch's
 // request (lastRunDry: a check batch re-runs as a check, as before);
 // none: batch rows with no batch of this group to repeat (not run).
-function rerunPlan(names) {
+// One re-run repeats one batch (review 2026-12-05): the rows of the last
+// batch go first; with none of those, the rows of the newest earlier batch
+// (own: that batch, see runOwnHere). later: rows of other earlier batches,
+// left for the next ↻ — the question says how many. Batches are never mixed
+// in one run: each question names one set and one stage, and nothing
+// starts on its own after it.
+// Left out of every re-run: a row whose name is another device's now
+// (runRowOther; in none), and — from the real side — a row a batch that
+// stopped on an internal error left unfinished (unsure: nobody knows how
+// far its commands went, so ↻ does not send them again; ▶ does, asked).
+function rerunPlan(all) {
   const req = lastRunReqHere();
-  if (lastRunDry) return req ? { check: [], batch: names, none: [] } : { check: names, batch: [], none: [] };
+  const other = all.filter(runRowOther);
+  const names = all.filter(n => !runRowOther(n));
+  if (lastRunDry) return req ? { check: [], batch: names, none: other, later: [], unsure: [] } : { check: names, batch: [], none: other, later: [], unsure: [] };
   // A row of this group's batch that a ⚡ checked afterwards (realPending)
   // still owes the batch's commands: it re-runs with the batch while that
   // batch is this group's; without one it is checked, never run for real
   // (review 2026-12-04 2nd A-3).
   const isCheck = n => { const s = runState[n] || {}; return !!s.dry && !(s.realPending && req); };
   const check = names.filter(isCheck);
-  const rest = names.filter(n => !isCheck(n));
-  return req ? { check, batch: rest, none: [] } : { check, batch: [], none: rest };
+  const isUnsure = n => !!(runState[n] || {}).unknown;
+  const unsure = names.filter(n => !isCheck(n) && isUnsure(n));
+  const rest = names.filter(n => !isCheck(n) && !isUnsure(n));
+  if (!req) return { check, batch: [], none: other.concat(rest), later: [], unsure };
+  const ownOf = n => (runState[n] || {}).own || null;
+  const cur = rest.filter(n => !ownOf(n));
+  const old = rest.filter(n => runOwnHere(ownOf(n)));
+  const none = other.concat(rest.filter(n => ownOf(n) && !runOwnHere(ownOf(n))));
+  if (cur.length) return { check, batch: cur, none, later: old, unsure };
+  if (!old.length) return { check, batch: [], none, later: [], unsure };
+  const own = old.map(ownOf).reduce((a, b) => (b.seq > a.seq ? b : a));
+  return { check, batch: old.filter(n => ownOf(n).seq === own.seq), none, later: old.filter(n => ownOf(n).seq !== own.seq), unsure, own };
+}
+// What ↻ says of the rows an internal error left unfinished (rerunPlan).
+function rerunUnsureText(n) {
+  return t("内部エラーで結果が分からない {n} 台は含みません（ログを確かめてから ▶ で実行してください）", { n });
 }
 // A check of rows, run as the row's ⚡ runs it: from the toolbar as shown,
 // the other rows' results kept, and the batch a later ↻ repeats put back
 // once it has started.
-async function rerunAsCheck(names) {
+// fixedReq: the request a toolbar ⚡ asked about (startRun).
+async function rerunAsCheck(names, fixedReq) {
   const keepDry = lastRunDry, keepReq = lastRunReq;
-  await doRun(names, true, false, true, null, true);
+  await doRun(names, true, false, true, fixedReq || null, true);
   lastRunDry = keepDry; lastRunReq = keepReq;
 }
 // The rows a re-run takes that the run tab's filter hides (↻ takes every
@@ -1892,7 +1995,9 @@ function rerunHiddenNote(names) {
 function rerunOneAfterKey(name) {
   const p = rerunPlan([name]);
   if (p.check.length) return rerunAsCheck(p.check);
-  if (p.batch.length) return doRun(p.batch, lastRunDry, true);
+  if (p.batch.length) return doRun(p.batch, lastRunDry, true, false, null, false, p.own);
+  if (p.unsure.length) { toast(rerunUnsureText(p.unsure.length), "warn"); return; }
+  if (runRowOtherStop(name)) return;
   toast(t("「{n}」を再実行する前回の一括実行がありません。▶ か ⚡ から実行してください", { n: name }), "warn");
 }
 
@@ -1900,18 +2005,20 @@ function rerunOneAfterKey(name) {
 // B): a toolbar changed between ▶ and its confirmation is not what runs.
 // rowCheck: a row's ⚡ (or a re-check of ⚡ rows, rerunAsCheck): the batch
 // before it stays the one ↻ repeats.
-async function doRun(names, dryRun, partial, keepRows, fixedReq, rowCheck) {
+// own: the earlier batch a partial re-run repeats for its rows (rerunPlan),
+// in place of the last one.
+async function doRun(names, dryRun, partial, keepRows, fixedReq, rowCheck, own) {
   // A partial re-run repeats this group's batch only; with none to repeat
   // nothing is sent for real (review 2026-12-04 S-2) — a check goes on,
   // built from the toolbar as a row's ⚡ is.
-  const base = partial ? lastRunReqHere() : null;
+  const base = partial ? (own ? runOwnHere(own) : lastRunReqHere()) : null;
   if (partial && !base && !dryRun) {
     toast(t("再実行する前回の一括実行がありません。▶ から実行してください"), "warn");
     return;
   }
   // A start the backend refuses (RunWith throws) puts the table back as it
   // was — the previous results and ↻ included.
-  const keep = { rows: { ...runState }, req: lastRunReq, dry: lastRunDry, targets: runTargets, totals: runTotals, start: runStartMs };
+  const keep = { rows: { ...runState }, req: lastRunReq, dry: lastRunDry, targets: runTargets, totals: runTotals, start: runStartMs, own: runOwn, dir: lastRunDir };
   // A full run starts from a clean table; a partial re-run (失敗・中断のみ)
   // resets only its own rows, so the devices that already finished keep
   // showing 完了 and their ログ表示 link. keepRows does the same for a
@@ -1926,36 +2033,52 @@ async function doRun(names, dryRun, partial, keepRows, fixedReq, rowCheck) {
   // batch's folder: it is cleared with the results and on a group switch.
   // The backend falls back to a new folder (run:done retryFallback) when
   // it cannot append there.
-  if (partial && lastRunDir && !dryRun) req.retryDir = lastRunDir; else delete req.retryDir;
+  // A row of an earlier batch goes back into that batch's folder.
+  const retryDir = own ? own.dir : lastRunDir;
+  if (partial && retryDir && !dryRun) req.retryDir = retryDir; else delete req.retryDir;
   // A row's ⚡ and a ↻ go over the last batch in the copy the backend keeps
   // for an unlock or a language switch (RunRequest.merge): that copy used to
   // be these rows alone, and the batch's table and ↻ were gone after it
   // (review 2026-12-04 2nd B).
   if (partial || rowCheck) req.merge = true; else delete req.merge;
+  // A new batch over rows that stay (keepRows): the backend's copy keeps
+  // those rows too, each with the batch it failed in (RunRequest.keep).
+  if (!partial && !rowCheck && keepRows) req.keep = true; else delete req.keep;
   // The real batch of this group a row's ⚡ checks a failed row of (read
   // before lastRunReq is set to the check's request below).
   const realBase = rowCheck && !lastRunDry ? lastRunReqHere() : null;
-  // A new batch: rows of an earlier one owe it nothing any more.
-  // A row left out of it keeps its ⚡ result, but no longer says ↻ runs its
-  // commands (↻ is about the new batch now; review 2026-12-04 3rd B).
-  if (!partial && !rowCheck) for (const k in runState) if (runState[k] && runState[k].realPending) {
-    const s = runState[k];
-    const message = s.message === t("接続・ログイン OK・コマンドはまだ実行していません（↻ で実行）") ? t("接続・ログイン OK（コマンドは送っていません）") : s.message;
-    runState[k] = { ...s, realPending: false, message };
-  }
+  // A new batch: rows of an earlier one owe it nothing any more — ↻ is
+  // about the new batch now; the failed rows it leaves on the table stay
+  // rows of the batch they failed in (runBatchOver).
+  if (!partial && !rowCheck) runBatchOver(targets, !!dryRun, lastRunReqHere(), lastRunDry, lastRunDir);
+  // A new real batch has no folder until it ends (run:done): the one
+  // before it is not where its ↻ appends — a batch that stopped on an
+  // internal error (no folder told) used to send its ↻ into the previous
+  // batch's folder (review 2026-12-05).
+  if (!partial && !rowCheck && !dryRun) lastRunDir = "";
   if (!partial) lastRunReq = req;
   lastRunDry = !!dryRun;
+  runOwn = partial && !dryRun && own ? own : null;
   targets.forEach(n => {
     // dry: a check's row, told apart from the batch's (unfinishedNames).
     // keptLog: a finished row's log, back on the row once a ⚡ of it ends
     // (a check writes no log, so its last event would clear the link).
-    const prev = runState[n] || {};
+    // The row is this device's from here on (runRowOther); what a row of
+    // that name said of another device is not carried over.
+    const dev = runDev(n), was = runState[n] || {};
+    const prev = was.id && dev && dev.id && dev.id !== was.id ? {} : was;
     const row = { phase: "queued", dry: !!dryRun };
+    if (dev && dev.id) row.id = dev.id; else if (prev.id) row.id = prev.id;
     if (dryRun && prev.logPath) row.keptLog = prev.logPath;
     // realPending: a row of the real batch that failed or was cut off, now
     // checked by ⚡ — ↻ still runs the batch's commands on it, pass or fail
     // (review 2026-12-04 2nd A-3). A real re-run of it starts clean.
-    if (realBase && (prev.realPending || (!prev.dry && ["error", "canceled"].includes(prev.phase)))) row.realPending = true;
+    // Not a row an internal error left unfinished (unknown): ↻ does not
+    // send its commands again, whatever a ⚡ of it says.
+    if (realBase && !prev.unknown && (prev.realPending || (!prev.dry && ["error", "canceled"].includes(prev.phase)))) row.realPending = true;
+    // A row of an earlier batch stays that batch's: through a ⚡ of it
+    // (while it still owes the commands) and through a re-run of it.
+    if (dryRun ? (prev.own && row.realPending) : (partial && own)) row.own = dryRun ? prev.own : own;
     runState[n] = row;
   });
   cancelling = false;
@@ -1979,7 +2102,7 @@ async function doRun(names, dryRun, partial, keepRows, fixedReq, rowCheck) {
     clearInterval(etaTimer); etaTimer = 0;
     for (const k in runState) delete runState[k];
     Object.assign(runState, keep.rows);
-    lastRunReq = keep.req; lastRunDry = keep.dry; runTargets = keep.targets; runTotals = keep.totals; runStartMs = keep.start;
+    lastRunReq = keep.req; lastRunDry = keep.dry; runTargets = keep.targets; runTotals = keep.totals; runStartMs = keep.start; runOwn = keep.own; lastRunDir = keep.dir;
     renderRun();
   }
 }
@@ -2129,8 +2252,9 @@ async function retryUnfinished() {
   // moved to another group, deleted, made GUI only): the backend runs none
   // of them, and a ↻ of only those ended as 0 台 「完了」 with the rows
   // left 順番待ち (review 2026-12-04 2nd B). Said, and left out.
+  // So is a row whose name is another device's now (runRowOther).
   const have = new Set(runGroupDevices().map(d => d.name));
-  const names = all.filter(n => have.has(n));
+  const names = all.filter(n => have.has(n) && !runRowOther(n));
   const gone = all.length - names.length;
   if (!names.length) {
     toast(t("再実行する {n} 台が、このグループに見つかりません（名前の変更・別グループへの移動・削除など）。▶ から実行してください", { n: gone }), "warn");
@@ -2143,16 +2267,19 @@ async function retryUnfinished() {
     // Rows whose ⚡ passed: the batch's commands go to them now.
     const passed = p.batch.filter(n => (runState[n] || {}).phase === "done").length;
     const passedNote = passed ? `<br><span style="font-size:12px">${esc(t("⚡ で接続 OK になった {n} 台にも、前回のコマンドを実行します", { n: passed }))}</span>` : "";
-    const extra = rerunHiddenNote(p.batch) + passedNote + left + goneNote;
-    const danger = await confirmRerun(p.batch, extra);
+    // Rows of other batches wait for the next ↻ (one batch a run).
+    const laterNote = p.later.length ? `<br><span style="font-size:12px;color:var(--warn)">${esc(t("別の実行で失敗した {n} 台は含みません（終わってからもう一度 ↻ を押すと、その実行のコマンドで再実行します）", { n: p.later.length }))}</span>` : "";
+    const unsureNote = p.unsure.length ? `<br><span style="font-size:12px;color:var(--warn)">${esc(rerunUnsureText(p.unsure.length))}</span>` : "";
+    const extra = rerunHiddenNote(p.batch) + passedNote + left + laterNote + unsureNote + goneNote;
+    const danger = await confirmRerun(p.batch, extra, p.own);
     if (danger === false) return;
     const ok = danger === true || await uiConfirm({
       title: t("失敗・中止のみ再実行"),
-      message: t("失敗・中止した <b>{n} 台</b>のみ再実行します（完了済みはそのまま）。よろしいですか？", { n: p.batch.length }) + rerunDetail(p.batch) + extra,
+      message: t("失敗・中止した <b>{n} 台</b>のみ再実行します（完了済みはそのまま）。よろしいですか？", { n: p.batch.length }) + rerunDetail(p.batch, p.own) + extra,
       okLabel: t("↻ 再実行"),
     });
     if (!ok) return;
-    doRun(p.batch, lastRunDry, true);
+    doRun(p.batch, lastRunDry, true, false, null, false, p.own);
     return;
   }
   if (p.check.length) {
@@ -2164,9 +2291,11 @@ async function retryUnfinished() {
     });
     if (!ok) return;
     rerunAsCheck(p.check);
-    if (p.none.length) toast(t("再実行する前回の一括実行がありません。▶ から実行してください"), "warn");
+    if (p.unsure.length) toast(rerunUnsureText(p.unsure.length), "warn");
+    else if (p.none.length) toast(t("再実行する前回の一括実行がありません。▶ から実行してください"), "warn");
     return;
   }
+  if (p.unsure.length) { toast(rerunUnsureText(p.unsure.length), "warn"); return; }
   toast(t("再実行する前回の一括実行がありません。▶ から実行してください"), "warn");
 }
 
@@ -2273,7 +2402,7 @@ function wireEvents() {
       // when nothing was read).
       logPath: ["done", "error", "canceled"].includes(ev.phase) ? (ev.logPath || prev.keptLog || "") : (ev.logPath || prev.logPath),
       // A check's row, and the log it had before the check (doRun).
-      dry: prev.dry, keptLog: prev.keptLog, realPending: prev.realPending,
+      dry: prev.dry, keptLog: prev.keptLog, realPending: prev.realPending, own: prev.own, id: prev.id,
       // 中止 pressed on this row, until the device's last event.
       stopping: !["done", "error", "canceled"].includes(ev.phase) && !!prev.stopping };
     // Hundreds of devices send events in bursts: one re-render per frame.
@@ -2298,6 +2427,7 @@ function wireEvents() {
 // The end of a batch: the run:done event, or - for a page reloaded while the
 // batch ran (ロック) and finished meanwhile - the results GetRunStatus kept.
 function applyRunDone(payload) {
+  if (!(payload && payload.restored)) runDoneSeen++;
   // Once per batch: after an unlock the results may come both from
   // GetRunStatus and from the run:done event right behind it.
   if (!running) return;
@@ -2306,7 +2436,11 @@ function applyRunDone(payload) {
   // Payload: {results, runDir, dryRun} (a bare array from older builds).
   const results = Array.isArray(payload) ? payload : (payload && payload.results) || [];
   const runDir = (payload && payload.runDir) || "";
-  if (runDir) lastRunDir = runDir; // 📂 この実行のフォルダ
+  // A ↻ of an earlier batch's rows (runOwn): 📂, ⇄ and the folder the last
+  // batch's own ↻ appends to stay the last batch's.
+  const older = runOwn;
+  runOwn = null;
+  if (runDir && !older) lastRunDir = runDir; // 📂 この実行のフォルダ
   // A re-run that could not append to the batch's folder (retryDir) went
   // to a new one: said, since 📂 now opens that folder, not the batch's.
   if (payload && payload.retryFallback && runDir) setTimeout(() => toast(t("前回のフォルダに追記できなかったため、再実行のログは新しいフォルダに保存しました: {d}", { d: runDir }), "warn", { ms: 8000 }), 800);
@@ -2314,11 +2448,17 @@ function applyRunDone(payload) {
   // Results kept across a lock after a row's ⚡ or a ↻ (RunDone.marks, only
   // in what GetRunStatus kept): the rows a ⚡ left, as doRun marked them.
   const marks = (payload && payload.marks) || {};
+  // The device behind each row (RunDone.IDs; the request's in the event).
+  const ids = (payload && (payload.ids || (payload.request && payload.request.ids))) || {};
   (results || []).forEach(r => {
     const prev = runState[r.device] || {};
     const mk = marks[r.device] || {};
     const rowDry = wasDry || !!mk.dry;
     const pending = prev.realPending || !!mk.realPending;
+    const isDry = prev.dry != null ? prev.dry : rowDry;
+    // The earlier batch the row failed in (RunRowMark.req): gone once a
+    // real run of the row has passed.
+    const own = prev.own || (mk.req ? { req: mk.req, dir: mk.dir || "", seq: mk.seq || 0 } : undefined);
     runState[r.device] = {
       phase: r.success ? "done" : (r.canceled ? "canceled" : "error"),
       message: r.success ? (r.logPath || (rowDry ? (pending ? t("接続・ログイン OK・コマンドはまだ実行していません（↻ で実行）") : t("接続・ログイン OK（コマンドは送っていません）")) : "")) : r.error,
@@ -2329,17 +2469,30 @@ function applyRunDone(payload) {
       total: prev.total,
       startedAt: prev.startedAt, connectAt: prev.connectAt, finishedAt: prev.finishedAt || Date.now(),
       warnings: r.warnings || [],
-      dry: prev.dry != null ? prev.dry : rowDry,
+      dry: isDry,
       realPending: pending,
+      own: r.success && !isDry ? undefined : own,
+      id: prev.id || ids[r.device],
     };
   });
+  // The earlier batch's re-run went to a new folder (retryFallback): its
+  // rows' next ↻ appends there.
+  if (older && runDir && runDir !== older.dir) for (const k in runState) {
+    const s = runState[k];
+    if (s && s.own && s.own.seq === older.seq) runState[k] = { ...s, own: { ...s.own, dir: runDir } };
+  }
   // The batch stopped on an internal error (logged in data\error.log):
   // devices still shown as running did not finish.
   const internalErr = payload && payload.error ? terr(payload.error) : "";
   if (internalErr) {
     Object.keys(runState).forEach(k => {
       const s = runState[k];
-      if (s && s.phase !== "done" && s.phase !== "error" && s.phase !== "canceled") runState[k] = { ...s, phase: "error", message: internalErr };
+      // unknown: how far the row's commands went is not known — ↻ leaves
+      // it out of a real re-run (rerunPlan; review 2026-12-05). A row that
+      // had ended is left as it ended. A connection check (dry) sent
+      // no command, so nothing is unknown about it: the row keeps what it
+      // owes, as a failed check does.
+      if (s && s.phase !== "done" && s.phase !== "error" && s.phase !== "canceled") runState[k] = { ...s, phase: "error", message: internalErr, unknown: !(wasDry || s.dry) };
     });
   }
   const wasCancel = cancelling;
@@ -2370,7 +2523,7 @@ function applyRunDone(payload) {
   // select on to 作業後, and 作業後 back to 指定なし — dropped in v1.9.35
   // (the field asked for the value it set to stay put). A re-run of
   // failures goes by the stage of its batch (lastRunReq).
-  const ranStage = lastRunReq ? (lastRunReq.stage || "") : runStage;
+  const ranStage = older ? "" : lastRunReq ? (lastRunReq.stage || "") : runStage;
   if (wasCancel) {
     const v = Object.values(runState);
     toast(t("中止しました（完了 {a}・失敗 {b}・中止/未実行 {c}）", {

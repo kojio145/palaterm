@@ -711,6 +711,24 @@ func expectHop(ctx context.Context, exp *expecter, pattern, skip string, from la
 	}
 }
 
+// hopQuietAfter is how long a hop must stay silent, a prompt line in its
+// output but none at the tail, before expectHopShell types a bare Enter to
+// have the prompt shown again. Twice the device login's promptNudgeAfter:
+// there the login is known to be over, here the hop may still be on its way
+// in (a MOTD, a slow profile script), and the Enter should not land in
+// pauses of a second or so. It costs the hop that logs after its prompt
+// this long, and no other hop anything.
+const hopQuietAfter = 2 * time.Second
+
+// hopNudges is how many such Enters one shell wait types at most (as the
+// device login's waitPrompt).
+const hopNudges = 2
+
+// rePromptLine is a line of the output that ends in a shell prompt
+// character, with more after it: what v1.10.10 took for the hop's prompt
+// the moment it ended a read.
+var rePromptLine = regexp.MustCompile(`[>#$%\]][ \t]*\r?\n`)
+
 // expectHopShell is expectHop waiting for the hop's shell prompt: a prompt
 // character ending the output and the far end silent on it since (atShell),
 // as waitShell has the first SSH hop wait. The first prompt character to
@@ -720,8 +738,26 @@ func expectHop(ctx context.Context, exp *expecter, pattern, skip string, from la
 // to the prompt, as Expect would. While the tail is a prompt character the
 // jump-failure checks wait, as the plain Expect matching there let them:
 // a prompt line identical to the previous hop's is landing.check's to say.
+//
+// A jump host that prints a line of its own after its prompt (a network
+// device logging to the terminal: "jump1# ", then "… lab: login ok.") never
+// has the prompt at the tail again, and v1.10.11 ran out the whole wait
+// there and failed the login (review 2026-12-05 D-2). Silence alone does
+// not say such a hop is in — a MOTD pauses just the same after a line that
+// ends in "%" or "]". So it is asked: with a prompt line in the output
+// (rePromptLine), none at the tail and the hop silent for hopQuietAfter, a
+// bare Enter is typed, and a hop at its shell shows its prompt again, which
+// atShell then takes. The Enter is not typed at a credential prompt (skip),
+// after the words of a failed jump, or at a question (reQuestionTail), and
+// hopNudges times at most.
+//
+// A hop that shows no prompt for it — one that never falls silent, one that
+// answers no Enter — ends as in v1.10.11, out of time: stopping there is
+// safer than taking some line for its prompt.
 func expectHopShell(ctx context.Context, exp *expecter, skip string, from landing, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	nudges := 0
+	var nudgedAt time.Time
 	for {
 		if atShell(exp) {
 			_ = exp.Expect(ctx, reShellDone, 0)
@@ -751,6 +787,12 @@ func expectHopShell(ctx context.Context, exp *expecter, skip string, from landin
 				return nil
 			}
 			return ErrExpectTimeout
+		}
+		if !tail && nudges < hopNudges && exp.Idle() >= hopQuietAfter && time.Since(nudgedAt) >= hopQuietAfter &&
+			!exp.Seen(reQuestionTail) && rePromptLine.MatchString(exp.Pending()) {
+			nudges++
+			nudgedAt = time.Now()
+			_ = exp.Send("")
 		}
 		select {
 		case <-ctx.Done():

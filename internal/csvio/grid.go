@@ -125,6 +125,9 @@ type CellError struct {
 func CellsDevice(c map[string]string) (model.Device, []CellError) {
 	var errs []CellError
 	get := func(k string) string { return strings.TrimSpace(c[k]) }
+	// A secret keeps its blanks; the line breaks an Excel cell leaves at
+	// its end are dropped (one inside it is Validate's to refuse).
+	secret := func(k string) string { return model.TrimSecret(c[k]) }
 	bad := func(k, msg string) { errs = append(errs, CellError{k, msg}) }
 	num := func(k string) int {
 		v := get(k)
@@ -207,8 +210,8 @@ func CellsDevice(c map[string]string) (model.Device, []CellError) {
 		Port: num("port"), SerialPort: get("serialPort"), Baud: num("baud"),
 		OSType: orDefault(get("osType"), "generic"), CommandSet: get("commandSet"),
 		Enabled: flag("enabled", true), UseGroupCreds: flag("useGroupCreds", false),
-		Username: get("username"), Password: c["password"], EnablePassword: c["enablePassword"],
-		AuthMethod: auth("authMethod"), KeyFile: get("keyFile"), KeyPassphrase: c["keyPassphrase"],
+		Username: get("username"), Password: secret("password"), EnablePassword: secret("enablePassword"),
+		AuthMethod: auth("authMethod"), KeyFile: get("keyFile"), KeyPassphrase: secret("keyPassphrase"),
 		LegacyAlgos: flag("legacyAlgos", false), Encoding: enc("encoding"), GUIPort: num("guiPort"), UseMyBastion: flag("useMyBastion", false),
 		CLIOff: !flag("cli", true), GUIOn: flag("gui", false), GUIScheme: scheme("guiScheme"),
 		TermColor: tint("termColor"),
@@ -238,10 +241,10 @@ func CellsDevice(c map[string]string) (model.Device, []CellError) {
 			Host:          get(p + "Host"),
 			Port:          num(p + "Port"),
 			Username:      get(p + "Username"),
-			Password:      c[p+"Password"],
+			Password:      secret(p + "Password"),
 			AuthMethod:    auth(p + "AuthMethod"),
 			KeyFile:       get(p + "KeyFile"),
-			KeyPassphrase: c[p+"KeyPassphrase"],
+			KeyPassphrase: secret(p + "KeyPassphrase"),
 			LegacyAlgos:   flag(p+"LegacyAlgos", false),
 			JumpCommand:   get(p + "JumpCommand"),
 		})
@@ -351,6 +354,10 @@ func ErrorColumn(msg string) string {
 	if m := reHopN.FindStringSubmatch(msg); m != nil {
 		p := "bastion" + m[1]
 		switch {
+		case strings.Contains(msg, "鍵パスフレーズに"):
+			return p + "KeyPassphrase"
+		case strings.Contains(msg, "パスワードに"):
+			return p + "Password"
 		case strings.Contains(msg, "すべて SSH") || strings.Contains(msg, "接続方式"):
 			return p + "Method"
 		case strings.Contains(msg, "ポート"):
@@ -375,6 +382,12 @@ func ErrorColumn(msg string) string {
 		return "site"
 	case strings.HasPrefix(msg, "役割に"):
 		return "role"
+	case strings.HasPrefix(msg, "パスワードに"):
+		return "password"
+	case strings.HasPrefix(msg, "enableパスワードに"):
+		return "enablePassword"
+	case strings.HasPrefix(msg, "鍵パスフレーズに"):
+		return "keyPassphrase"
 	}
 	switch {
 	case strings.Contains(msg, "すべて SSH"):

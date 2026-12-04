@@ -3365,3 +3365,32 @@ I18N_EN_PATTERNS.push(
   [/コマンドセットが無いためログインのみの機器: (.+?)(?=。|$)/, "Only logged in (no command set): $1"],
 );
 I18N_EN["質問の表示が Ctrl+C で戻らなかったため、ログアウトせずにシリアルを閉じました（コンソールはログインしたままです。次に使う前に確認してください）"] = "The question on screen did not go away with Ctrl+C, so the serial line was closed without logging out (the console is still logged in: check it before its next use)";
+// v1.10.12 (review 2026-12-05).
+Object.assign(I18N_EN, {
+  "接続先が変わる機器があります": "Some devices will change address",
+  "取り込みの確認": "Confirm import",
+  "グループ「{g}」の既存の機器 {n} 台の接続先が、このファイルの値に変わります。別の拠点の一覧ではないか確かめてください。": "{n} existing device(s) in group \"{g}\" will get the address in this file. Check that this is not another site's list.",
+  "ほか {n} 台": "and {n} more",
+  "並び順を変更（未保存）": "Order changed (not saved)",
+  "並び順の変更を保存していません。下書きは残しておき、あとで「表で編集」から続けられます。": "The new order is not saved. The draft is kept; continue later from \"Edit as table\".",
+  "並び順の変更を取り消し、保存済みの並び順に戻します。": "Discards the new order and goes back to the saved one.",
+  "別の実行で失敗した {n} 台は含みません（終わってからもう一度 ↻ を押すと、その実行のコマンドで再実行します）": "{n} device(s) that failed in another run are not included (press ↻ again afterwards to rerun them with that run's commands)",
+  "失敗したときと同じ内容で実行します — コマンド: {c}": "Runs the same as when it failed — commands: {c}",
+  "複数行の header は手で入れ直す": "re-enter a multi-line header by hand",
+  "header の直後のブロック: 中の差分を手で確認": "block right after a header: check the differences inside by hand",
+  "VLAN の中の設定は手で確認": "check the settings inside this VLAN by hand",
+  "元の一覧が変わりました。内容を確かめてから、もう一度「取り込む」を押してください": "The source list has changed. Check the preview, then press Import again",
+  "内部エラーで結果が分からない {n} 台は含みません（ログを確かめてから ▶ で実行してください）": "{n} device(s) whose result is unknown after an internal error are not included (check the logs, then run them with ▶)",
+  "header の直後の行: 入れ直すか手で確認": "line right after a header: check whether to put it back",
+  "header の直後の行: 消すか手で確認": "line right after a header: check whether to remove it",
+  "取り込む行がなくなりました": "There are no rows left to import",
+  "下書き 並び順（未反映）": "Draft: row order (not applied)",
+  "下書きを復元しました（並び順）": "Draft restored (row order)",
+});
+I18N_EN_PATTERNS.push(
+  [/引用符の閉じていないセルがあり、行ごとに読みました（([0-9, ]+?) 行目(?: ほか ([0-9]+) 行)?）/, (m, a, b) => `Some cells have an unclosed quote; the lines were read as separate rows (line ${a}${b ? ` and ${b} more` : ""})`],
+  [/引用符の合わないセルが複数行にまたがっています。内容を確かめてください（([0-9, ]+?) 行目(?: ほか ([0-9]+) 行)?）/, (m, a, b) => `A cell with unbalanced quotes runs over several lines. Check what was read (line ${a}${b ? ` and ${b} more` : ""})`],
+  [/(自分の踏み台|踏み台)([0-9]+)段目の(?=パスワードに|鍵パスフレーズに)/, (m, a, n) => `${a === "踏み台" ? "Jump host" : "My jump host"} ${n}: `],
+  [/グループ既定の ?(?=パスワードに|enableパスワードに)/, "Group default: "],
+  [/(enableパスワード|鍵パスフレーズ|パスワード)に改行・制御文字は使えません/, (m, a) => `the ${a === "パスワード" ? "password" : a === "enableパスワード" ? "enable password" : "key passphrase"} cannot contain line breaks or control characters`],
+);

@@ -1156,6 +1156,9 @@ func (a *App) schedStartNext(now time.Time) {
 		if errors.Is(err, errBatchBusy) {
 			return // waits its turn
 		}
+		if err == nil {
+			return // started: startScheduled took it out of the queue itself
+		}
 		a.schedPop(job)
 		if errors.Is(err, errSchedGone) {
 			continue // deleted or stopped while it waited: nothing to record
@@ -1295,6 +1298,32 @@ func schedAddPendingPins(snap *model.Inventory, pins map[string]string) {
 	}
 }
 
+// schedClaimLocked marks job as the round running now and takes it out of
+// the queue, in one step under a.mu (held by the caller) and s.mu.
+//
+// Marked running under the same lock that claimed the batch: a 止める or
+// delete (which change the vault under a.mu first) either finds the schedule
+// gone or finds it running here, never neither.
+//
+// Out of the queue under that lock too: what drops the waiting firings (an
+// edit saved, the exit, a last look that cannot be written) takes s.mu and
+// must find only the ones still waiting. The job used to stay queued until
+// schedStartNext popped it after a.mu was released, and an edit saved in
+// between recorded the round already running as not run
+// (review 2026-12-05).
+func (a *App) schedClaimLocked(job schedJob, total int) {
+	s := &a.sched
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.runID, s.runName, s.runDone, s.runTotal = job.sc.ID, job.sc.Name, 0, total
+	for i, j := range s.queue {
+		if j.sc.ID == job.sc.ID && j.due.Equal(job.due) && j.manual == job.manual {
+			s.queue = append(s.queue[:i], s.queue[i+1:]...)
+			break
+		}
+	}
+}
+
 // startScheduled claims the batch slot for job and runs it in the
 // background; errBatchBusy when another batch holds the slot.
 func (a *App) startScheduled(job schedJob) error {
@@ -1373,14 +1402,9 @@ func (a *App) startScheduled(job schedJob) error {
 		}
 	}
 	ctx, cancel := a.beginRunLocked(job.sc.Name)
-	// Marked running under the same lock that claimed the batch: a 止める
-	// or delete (which change the vault under a.mu first) either finds the
-	// schedule gone above or finds it running here, never neither.
-	s := &a.sched
-	s.mu.Lock()
-	s.runID, s.runName, s.runDone, s.runTotal = job.sc.ID, job.sc.Name, 0, total
-	s.mu.Unlock()
+	a.schedClaimLocked(job, total)
 	a.mu.Unlock()
+	s := &a.sched
 	a.emitSched()
 	dir := a.schedRunDir(job.sc, settings, ids)
 

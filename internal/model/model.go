@@ -622,6 +622,35 @@ func ValidateMyBastions(chain []Bastion) error {
 		if err := CheckCommandText(b.JumpCommand); err != nil {
 			return fmt.Errorf("自分の踏み台%d段目のジャンプコマンドに%w", n, err)
 		}
+		chain[i].Password, chain[i].KeyPassphrase = TrimSecret(b.Password), TrimSecret(b.KeyPassphrase)
+		if err := checkHopSecrets(chain[i]); err != nil {
+			return fmt.Errorf("自分の踏み台%d段目の%w", n, err)
+		}
+	}
+	return nil
+}
+
+// checkHopSecrets is CheckSecretText for a jump host's password and key
+// passphrase ("パスワードに…"; the caller names the hop).
+func checkHopSecrets(b Bastion) error {
+	if err := CheckSecretText(b.Password); err != nil {
+		return fmt.Errorf("パスワードに%w", err)
+	}
+	if err := CheckSecretText(b.KeyPassphrase); err != nil {
+		return fmt.Errorf("鍵パスフレーズに%w", err)
+	}
+	return nil
+}
+
+// ValidateCreds checks a group's default credentials before the group is
+// saved (see CheckSecretText); line breaks at the end are dropped.
+func (g *DeviceGroup) ValidateCreds() error {
+	g.Password, g.EnablePassword = TrimSecret(g.Password), TrimSecret(g.EnablePassword)
+	if err := CheckSecretText(g.Password); err != nil {
+		return fmt.Errorf("グループ既定のパスワードに%w", err)
+	}
+	if err := CheckSecretText(g.EnablePassword); err != nil {
+		return fmt.Errorf("グループ既定の enableパスワードに%w", err)
 	}
 	return nil
 }
@@ -963,6 +992,9 @@ const GridUngrouped = "__ungrouped__"
 type GridDraft struct {
 	Rows    []GridRow `json:"rows"`
 	Deleted []GridRow `json:"deleted,omitempty"`
+	// Moved: rows were moved in the table and their order is not saved yet
+	// (a draft of nothing but a new order is kept for it).
+	Moved bool `json:"moved,omitempty"`
 	// Saved is when the draft was last written (RFC 3339).
 	Saved string `json:"saved,omitempty"`
 }
@@ -1242,12 +1274,26 @@ func (d *Device) Validate() error {
 	if ReservedName(d.Name) || ReservedName(d.Group) {
 		return errors.New(ReservedNameMsg)
 	}
+	// What is typed to the device at login (see CheckSecretText). Checked
+	// where a device is saved, never when the vault is read: a value stored
+	// before this check stays until its device is saved again. A GUI-only
+	// device's are checked too (before the return for it below): its
+	// password is what the GUI window fills in, and the CLI may be turned
+	// on later without the device being typed in again.
+	d.Password, d.EnablePassword, d.KeyPassphrase = TrimSecret(d.Password), TrimSecret(d.EnablePassword), TrimSecret(d.KeyPassphrase)
+	for _, f := range []struct{ label, v string }{{"パスワード", d.Password}, {"enableパスワード", d.EnablePassword}, {"鍵パスフレーズ", d.KeyPassphrase}} {
+		if err := CheckSecretText(f.v); err != nil {
+			return fmt.Errorf("%sに%w", f.label, err)
+		}
+	}
 	// Addresses are saved as they will be dialed: a blank pasted around one
 	// passed the checks below and then failed the name lookup on connecting.
 	d.Host = strings.TrimSpace(d.Host)
 	d.NormalizeBastions()
 	for i := range d.Bastions {
 		d.Bastions[i].Host = strings.TrimSpace(d.Bastions[i].Host)
+		d.Bastions[i].Password = TrimSecret(d.Bastions[i].Password)
+		d.Bastions[i].KeyPassphrase = TrimSecret(d.Bastions[i].KeyPassphrase)
 	}
 	if c, ok := ParseTermColor(d.TermColor); ok {
 		d.TermColor = c
@@ -1366,6 +1412,9 @@ func (d *Device) Validate() error {
 		// the text is kept with the device, so it is checked either way).
 		if err := CheckCommandText(b.JumpCommand); err != nil {
 			return fmt.Errorf("踏み台%d段目のジャンプコマンドに%w", i+1, err)
+		}
+		if err := checkHopSecrets(b); err != nil {
+			return fmt.Errorf("踏み台%d段目の%w", i+1, err)
 		}
 	}
 	return nil

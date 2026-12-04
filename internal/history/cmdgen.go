@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Commands from a comparison: what to type to take the device from its
@@ -65,6 +66,7 @@ func GenerateCommands(a, b, direction, osType string) CmdGen {
 	if g.Family == "cisco" {
 		w.comment = "!"
 	}
+	w.rawA, w.rawB = la, splitLines(b)
 	switch g.Family {
 	case "cisco":
 		w.cisco()
@@ -315,6 +317,12 @@ type cmdWriter struct {
 	reordered bool
 	warnings  []string
 	chunks    []chunk
+	// Comware: the multi-line headers of the comparison (cmdgen_cwheader.go).
+	cw *cwHeaders
+	rawA, rawB   []string // the two logs, line by line (DiffLine.LineA / LineB index them)
+	// Comware: the lines already worked out for a pair of trunk VLAN
+	// lists (the same lists on port after port, "all" above all).
+	trunkMemo map[string][]string
 }
 
 func (w *cmdWriter) line(text string, row int) CmdLine {
@@ -597,8 +605,16 @@ func (w *cmdWriter) cisco() {
 			w.add(c)
 		}
 	}
+	// The top-level VLAN lines ("vlan 1,10,20") go back by their
+	// difference, as one set (review 2026-12-05 P-1).
+	vlans := w.vlanIDLists(tree, consumed, ciscoVlanRead)
+	vlanCfg := w.vlanCfgBlocks(tree, consumed)
 	for _, n := range tree {
 		if consumed[n.row] || !n.changed(lines) {
+			continue
+		}
+		if vlans.rows[n.row] {
+			w.ciscoVlanChunks(tree, consumed, vlans)
 			continue
 		}
 		if !n.head {
@@ -612,8 +628,12 @@ func (w *cmdWriter) cisco() {
 			w.ciscoBanner(n)
 			continue
 		}
+		if w.ciscoVlanHead(n, vlans) || w.ciscoVlanHead(n, vlanCfg) {
+			continue
+		}
 		w.ciscoBlock(n, 0)
 	}
+	w.ciscoVlanChunks(tree, consumed, vlans)
 	if len(w.chunks) == 0 {
 		return
 	}
@@ -735,7 +755,19 @@ func (w *cmdWriter) ciscoBlock(n *cnode, depth int) {
 	var nos, rest, own []CmdLine
 	vlanRows := w.allowedVlanRows(n)
 	for _, k := range n.kids {
-		if !k.changed(lines) || vlanRows[k.row] {
+		if !k.changed(lines) {
+			continue
+		}
+		if vlanRows[k.row] {
+			// A list line paired with another statement: the statement
+			// goes the one-line way (review 2026-12-05).
+			for _, l := range w.oddSide(k.row, allowedVlanRe.MatchString, noToggle) {
+				if strings.HasPrefix(strings.TrimSpace(l.Text), "no ") {
+					nos = append(nos, l)
+				} else {
+					rest = append(rest, l)
+				}
+			}
 			continue
 		}
 		if k.head {
@@ -854,10 +886,12 @@ func (w *cmdWriter) allowedVlanLines(n *cnode, rows map[int]bool) []CmdLine {
 				first = k.row
 			}
 		}
-		if l.Kind != "+" {
+		// Only the side that is a line of the list (the other side of
+		// such a pair is written by ciscoBlock, see oddSide).
+		if l.Kind != "+" && allowedVlanRe.MatchString(l.A) {
 			ea = append(ea, ent{k.row, l.LineA, l.A})
 		}
-		if l.Kind != "-" {
+		if l.Kind != "-" && allowedVlanRe.MatchString(l.B) {
 			eb = append(eb, ent{k.row, l.LineB, l.B})
 		}
 	}
@@ -929,7 +963,12 @@ func (w *cmdWriter) wholeBlock(n *cnode, c *chunk) {
 		if k.head {
 			w.wholeBlock(k, c)
 			t := strings.TrimSpace(lines[k.row].A)
-			c.lines = append(c.lines, w.ctx(exitFor(t, lines[k.row].Depth), -1))
+			closer := exitFor(t, lines[k.row].Depth)
+			if w.cw != nil {
+				// Comware / VRP: there is no "exit".
+				closer = strings.Repeat(" ", lines[k.row].Depth) + "quit"
+			}
+			c.lines = append(c.lines, w.ctx(closer, -1))
 		}
 	}
 }
@@ -1014,6 +1053,9 @@ func (w *cmdWriter) ciscoLeaf(row int, sub bool) ([]CmdLine, bool) {
 					out = append(out, w.line(lead+key+" "+gone+ma[4], row))
 				}
 			}
+			return out, len(out) > 0
+		}
+		if out, ok := w.subVlanDelta(a, b, row); ok {
 			return out, len(out) > 0
 		}
 		if overwriteSetting(ta, tb) || strings.EqualFold(strings.TrimSpace(noToggle(tb)), ta) {
@@ -1577,13 +1619,23 @@ func (w *cmdWriter) yamaha() {
 		if n.head {
 			c := chunk{phase: phOther, sub: 5}
 			c.lines = append(c.lines, w.ctx(t, n.row))
-			for _, k := range n.kids {
+			// Every level under the heading: the listing indents
+			// further what belongs together (" ipsec tunnel 101" and
+			// its "  ipsec sa policy …"), but the context is the
+			// select at the top alone. Stopping at the first level
+			// lost the lines below it (review 2026-12-05, E-2).
+			var under func(k *cnode)
+			under = func(k *cnode) {
 				if !k.changed(lines) {
-					continue
+					return
 				}
-				for _, cl := range w.yamahaLeaf(k.row) {
-					c.lines = append(c.lines, cl)
+				c.lines = append(c.lines, w.yamahaLeaf(k.row)...)
+				for _, kk := range k.kids {
+					under(kk)
 				}
+			}
+			for _, k := range n.kids {
+				under(k)
 			}
 			if len(c.lines) > 1 {
 				w.add(c)
@@ -1616,7 +1668,9 @@ func (w *cmdWriter) yamahaLeaf(row int) []CmdLine {
 	case "-":
 		return []CmdLine{w.line(a, row)}
 	case "~":
-		if firstWords(a, 2) != firstWords(b, 2) {
+		// Another destination, another filter number … is another entry:
+		// B's stays in force unless it is removed (review 2026-12-05 P-3).
+		if !yamahaSameEntry(a, b) {
 			return []CmdLine{w.line(noToggle(b), row), w.line(a, row)}
 		}
 		return []CmdLine{w.line(a, row)}
@@ -1664,18 +1718,56 @@ func (w *cmdWriter) comware() {
 	lines := w.res.Lines
 	tree := cmdTree(lines)
 	w.skipped = w.res.SecretLines
+	w.cw = w.comwareHeaders()
+	// The rows that are not really in the block the tree put them in go
+	// to the top level; what only moved between parents cancels out.
+	tree = w.comwareLift(tree)
+	w.comwareCancel(tree)
+	inHeader := map[int]bool{}
+	for r := range w.cw.side {
+		inHeader[r] = true
+	}
+	add := func(cl []CmdLine) {
+		if len(cl) > 0 {
+			w.add(chunk{lines: cl, phase: phOther, sub: 5})
+		}
+	}
+	// The top-level VLAN lines ("vlan 10 to 20", "vlan batch 10 20") go
+	// back by their difference, as one set (review 2026-12-05 P-1).
+	vlans, batch := w.comwareVlanLists(tree, inHeader)
 	for _, n := range tree {
-		if !n.changed(lines) {
+		switch {
+		case w.cw.side[n.row] != 0:
+			// A line of a header's text (what was under it is at the
+			// top level now).
+			add(w.headerRow(n.row))
+			continue
+		case w.cw.skip[n] || !n.changed(lines):
+			continue
+		case w.byHand(n):
+			add(w.handTree(n))
+			continue
+		case w.cw.pair[n] != nil:
+			w.pairBlock(n, w.cw.pair[n])
 			continue
 		}
-		if !n.head {
-			if cl, ok := w.comwareLeaf(n.row); ok {
-				w.add(chunk{lines: cl, phase: phOther, sub: 5})
+		if vlans.rows[n.row] {
+			w.comwareVlanChunks(tree, inHeader, vlans, batch)
+			continue
+		}
+		if !n.head || (len(n.kids) == 0 && w.cw.gone[n.row] != 0) {
+			if cl, ok := w.leafOf(n); ok {
+				add(w.quitAfterViews(cl))
 			}
+			continue
+		}
+		if !inHeader[n.row] && w.comwareVlanHead(n, vlans, batch) {
 			continue
 		}
 		w.comwareBlock(n)
 	}
+	w.comwareVlanChunks(tree, inHeader, vlans, batch)
+	w.headerLeftovers()
 	if len(w.chunks) == 0 {
 		return
 	}
@@ -1687,6 +1779,14 @@ func (w *cmdWriter) comware() {
 
 func (w *cmdWriter) comwareBlock(n *cnode) {
 	lines := w.res.Lines
+	if w.cw != nil && w.cw.side[n.row] != 0 {
+		// A line of a multi-line header's text inside a block: not a
+		// command, and nothing is under it (comwareLift).
+		if cl := w.headerRow(n.row); len(cl) > 0 {
+			w.add(chunk{lines: cl, phase: phOther, sub: 5})
+		}
+		return
+	}
 	head := strings.TrimSpace(rowText(lines[n.row]))
 	old := strings.TrimSpace(lines[n.row].A)
 	phys := physIface.MatchString(head)
@@ -1718,11 +1818,29 @@ func (w *cmdWriter) comwareBlock(n *cnode) {
 	var undos, rest []CmdLine
 	trunkRows := w.comwareTrunkRows(n)
 	for _, k := range n.kids {
-		if !k.changed(lines) || trunkRows[k.row] {
+		if !k.changed(lines) {
+			continue
+		}
+		if trunkRows[k.row] {
+			// A line of the list paired with another statement ("port
+			// trunk pvid vlan 20"): the list's side goes into the set,
+			// the statement goes the one-line way. Skipping the row
+			// lost it (review 2026-12-05 D-1).
+			var odd []CmdLine
+			if w.cw == nil || w.cw.hide[k] == 0 {
+				odd = w.oddSide(k.row, cwTrunkVlans.MatchString, undoToggle)
+			}
+			for _, l := range odd {
+				if strings.HasPrefix(strings.TrimSpace(l.Text), "undo ") {
+					undos = append(undos, l)
+				} else {
+					rest = append(rest, l)
+				}
+			}
 			continue
 		}
 		if k.head {
-			sub := &cmdWriter{res: w.res, rows: w.rows, os: w.os, comment: w.comment}
+			sub := &cmdWriter{res: w.res, rows: w.rows, os: w.os, comment: w.comment, cw: w.cw}
 			sub.comwareBlock(k)
 			for _, sc := range sub.chunks {
 				rest = append(rest, sc.lines...)
@@ -1730,7 +1848,7 @@ func (w *cmdWriter) comwareBlock(n *cnode) {
 			w.manual += sub.manual
 			continue
 		}
-		cl, ok := w.comwareLeaf(k.row)
+		cl, ok := w.leafOf(k)
 		if !ok {
 			continue
 		}
@@ -1762,9 +1880,30 @@ func (w *cmdWriter) comwareLeaf(row int) ([]CmdLine, bool) {
 	l := w.res.Lines[row]
 	a, b := l.A, l.B
 	ta, tb := strings.TrimSpace(a), strings.TrimSpace(b)
-	switch l.Kind {
+	kind := l.Kind
+	if w.cw != nil {
+		switch {
+		case w.cw.side[row] != 0:
+			cl := w.headerRow(row)
+			return cl, len(cl) > 0
+		}
+		// A top-level statement that had another parent on the other
+		// side (a header's line, the last interface): the same statement
+		// there is no change.
+		switch g := w.cw.gone[row] | w.cw.cur; {
+		case g == 0:
+		case kind == "~" && g == sideA:
+			kind = "+"
+		case kind == "~" && g == sideB:
+			kind = "-"
+		default:
+			return nil, false
+		}
+	}
+	switch kind {
 	case "+":
-		return []CmdLine{w.line(undoToggle(b), row)}, true
+		out := w.comwareUndo(b, row)
+		return out, len(out) > 0
 	case "-":
 		return []CmdLine{w.line(a, row)}, true
 	case "~":
@@ -1774,9 +1913,48 @@ func (w *cmdWriter) comwareLeaf(row int) ([]CmdLine, bool) {
 		if overwriteSetting(ta, tb) || strings.EqualFold(strings.TrimSpace(undoToggle(tb)), ta) {
 			return []CmdLine{w.line(a, row)}, true
 		}
-		return []CmdLine{w.line(undoToggle(b), row), w.line(a, row)}, true
+		return append(w.comwareUndo(b, row), w.line(a, row)), true
 	}
 	return nil, false
+}
+
+// cwHybridUntagged: a hybrid port's untagged VLANs — Comware's "port
+// hybrid vlan 1 10 untagged", VRP's "port hybrid untagged vlan 1 10".
+var cwHybridUntagged = regexp.MustCompile(`(?i)^(\s*)(port hybrid vlan|port hybrid untagged vlan) ([0-9]+(?:\s+(?:to\s+)?[0-9]+)*)(\s+untagged)?\s*$`)
+
+// comwareUndo: the line(s) that take a statement only B has away. A
+// trunk's VLAN list that A does not have at all goes without VLAN 1: a
+// trunk passes VLAN 1 by default ("permit vlan 1" / "allow-pass vlan 1"
+// is what the port had before the list was typed), and undoing the list
+// as listed would take it off too (review 2026-12-05, second pass). A
+// trunk A wanted without VLAN 1 says so with a line of its own.
+func (w *cmdWriter) comwareUndo(b string, row int) []CmdLine {
+	if m := cwHybridUntagged.FindStringSubmatch(b); m != nil {
+		// A hybrid port has VLAN 1 untagged by default, the same way
+		// (review 2026-12-05, E-7). The rest of the line as it was.
+		list, tail := m[3], m[4]
+		if set, ok := comwareVlanSet(list); ok && set[1] && !isVlanAll(list) {
+			var out []CmdLine
+			for _, t := range comwareVlanTexts(set, map[int]bool{1: true}) {
+				out = append(out, w.line(m[1]+"undo "+m[2]+" "+t+tail, row))
+			}
+			return out
+		}
+		return []CmdLine{w.line(undoToggle(b), row)}
+	}
+	m := cwTrunkVlans.FindStringSubmatch(b)
+	if m == nil {
+		return []CmdLine{w.line(undoToggle(b), row)}
+	}
+	set, ok := comwareVlanSet(m[3])
+	if !ok || !set[1] {
+		return []CmdLine{w.line(undoToggle(b), row)}
+	}
+	var out []CmdLine
+	for _, t := range comwareVlanTexts(set, map[int]bool{1: true}) {
+		out = append(out, w.line(m[1]+"undo "+m[2]+" "+t, row))
+	}
+	return out
 }
 
 // cwTrunkVlans: Comware's "port trunk permit vlan 10 20 to 30" and VRP's
@@ -1879,8 +2057,7 @@ func (w *cmdWriter) comwareTrunkLines(n *cnode, rows map[int]bool) []CmdLine {
 		return nil
 	}
 	lines := w.res.Lines
-	setA, setB := map[int]bool{}, map[int]bool{}
-	allA := false
+	var listA, listB []string
 	lead, key := "", ""
 	first := -1
 	for _, k := range n.kids {
@@ -1897,39 +2074,73 @@ func (w *cmdWriter) comwareTrunkLines(n *cnode, rows map[int]bool) []CmdLine {
 				if key == "" {
 					lead, key = m[1], m[2]
 				}
-				s, _ := comwareVlanSet(m[3])
-				for v := range s {
-					setA[v] = true
-				}
-				allA = allA || isVlanAll(m[3])
+				listA = append(listA, m[3])
 			}
 		}
 		if l.Kind != "-" {
 			if m := cwTrunkVlans.FindStringSubmatch(l.B); m != nil {
-				s, _ := comwareVlanSet(m[3])
-				for v := range s {
-					setB[v] = true
-				}
+				listB = append(listB, m[3])
 			}
 		}
 	}
 	if first < 0 {
 		return nil
 	}
-	return w.comwareTrunkDiff(lead, key, setA, setB, allA, first)
+	// The same pair of lists gives the same lines: worked out once (3000
+	// ports with "vlan all" took seconds, review 2026-12-05).
+	memo := lead + "\x00" + key + "\x00" + strings.Join(listA, "\x01") + "\x00" + strings.Join(listB, "\x01")
+	texts, ok := w.trunkMemo[memo]
+	if !ok {
+		setA, setB := map[int]bool{}, map[int]bool{}
+		allA := false
+		for _, t := range listA {
+			s, _ := comwareVlanSet(t)
+			for v := range s {
+				setA[v] = true
+			}
+			allA = allA || isVlanAll(t)
+		}
+		for _, t := range listB {
+			s, _ := comwareVlanSet(t)
+			for v := range s {
+				setB[v] = true
+			}
+		}
+		texts = []string{}
+		for _, l := range w.comwareTrunkDiff(lead, key, setA, setB, allA, first) {
+			texts = append(texts, l.Text)
+		}
+		if w.trunkMemo == nil {
+			w.trunkMemo = map[string][]string{}
+		}
+		w.trunkMemo[memo] = texts
+	}
+	var out []CmdLine
+	for _, t := range texts {
+		out = append(out, w.line(t, first))
+	}
+	return out
 }
 
 func isVlanAll(s string) bool { return strings.EqualFold(strings.TrimSpace(s), "all") }
 
-// comwareVlanSet expands "10 20 to 22" (or "all": 1-4094) into its numbers.
-func comwareVlanSet(s string) (map[int]bool, bool) {
-	out := map[int]bool{}
-	if isVlanAll(s) {
-		for v := 1; v <= 4094; v++ {
-			out[v] = true
-		}
-		return out, true
+// allVlans is 1-4094, built once. Read only: comwareVlanSet hands the
+// same map to every caller.
+var allVlans = sync.OnceValue(func() map[int]bool {
+	out := make(map[int]bool, 4094)
+	for v := 1; v <= 4094; v++ {
+		out[v] = true
 	}
+	return out
+})
+
+// comwareVlanSet expands "10 20 to 22" (or "all": 1-4094, a shared map
+// that must not be written to) into its numbers.
+func comwareVlanSet(s string) (map[int]bool, bool) {
+	if isVlanAll(s) {
+		return allVlans(), true
+	}
+	out := map[int]bool{}
 	f := strings.Fields(s)
 	for i := 0; i < len(f); i++ {
 		lo, err := strconv.Atoi(f[i])

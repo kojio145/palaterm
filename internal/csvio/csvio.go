@@ -279,9 +279,11 @@ func importWith(text string) ([]model.Device, func(string) bool, error) {
 	}
 	// secret is get without trimming: a password may begin or end with a
 	// space, and must read back as it was written.
+	// Line breaks at its end (an Excel cell's) are dropped: sent at login
+	// they would be a second Enter (model.TrimSecret).
 	secret := func(row []string, key string) string {
 		if i, ok := idx[strings.ToLower(key)]; ok && i < len(row) {
-			return cellIn(row[i])
+			return model.TrimSecret(cellIn(row[i]))
 		}
 		return ""
 	}
