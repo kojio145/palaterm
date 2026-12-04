@@ -61,6 +61,8 @@ func (a *App) SaveFillRule(r model.FillRule) (string, error) {
 		a.mu.Unlock()
 		return "", fmt.Errorf("同じ名前のルール「%s」があります", r.Name)
 	}
+	// A failed save puts the rules back (review 2026-12-04 B).
+	snap := a.snapshotLocked()
 	if i := a.fillRuleIndex(r.ID); r.ID != "" && i >= 0 {
 		r.LastUsed = a.inv.FillRules[i].LastUsed
 		a.inv.FillRules[i] = r
@@ -69,7 +71,7 @@ func (a *App) SaveFillRule(r model.FillRule) (string, error) {
 		a.inv.FillRules = append(a.inv.FillRules, r)
 	}
 	a.mu.Unlock()
-	return r.ID, a.persist()
+	return r.ID, a.persistOr(snap, nil)
 }
 
 // ReorderFillRules puts the rules in the order of their IDs.
@@ -79,9 +81,10 @@ func (a *App) ReorderFillRules(order []string) error {
 		a.mu.Unlock()
 		return errVaultLocked
 	}
+	snap := a.snapshotLocked() // a failed save puts the order back (review 2026-12-04 B)
 	reorderSlots(a.inv.FillRules, func(r model.FillRule) string { return r.ID }, order)
 	a.mu.Unlock()
-	return a.persist()
+	return a.persistOr(snap, nil)
 }
 
 // DeleteFillRule removes a rule. The sets it linked keep their values.
@@ -96,9 +99,10 @@ func (a *App) DeleteFillRule(id string) error {
 		a.mu.Unlock()
 		return fmt.Errorf("ルールが見つかりません")
 	}
+	snap := a.snapshotLocked() // a failed save puts it back (review 2026-12-04 B)
 	a.inv.FillRules = append(a.inv.FillRules[:i], a.inv.FillRules[i+1:]...)
 	a.mu.Unlock()
-	return a.persist()
+	return a.persistOr(snap, nil)
 }
 
 // fillRuleFile is a 変数ルール as written to a file.
@@ -126,7 +130,9 @@ func (a *App) ExportFillRule(id string) (string, error) {
 	}
 	r := a.inv.FillRules[i]
 	a.mu.Unlock()
-	r.ID, r.LastUsed = "", ""
+	// The sample file's name stays here: it names a file of this PC
+	// (review 2026-12-04 B).
+	r.ID, r.LastUsed, r.SampleName = "", "", ""
 	data, err := json.MarshalIndent(fillRuleFile{Format: fillRuleFormat, Version: 1, App: "PalaTerm " + appVersion, Rule: r}, "", "  ")
 	if err != nil {
 		return "", err
@@ -177,9 +183,13 @@ func (a *App) ImportFillRuleFile() (string, error) {
 		n = fmt.Sprintf("%s (%d)", r.Name, i)
 	}
 	r.Name = n
+	snap := a.snapshotLocked() // a failed save takes it out again (review 2026-12-04 B)
 	a.inv.FillRules = append(a.inv.FillRules, r)
 	a.mu.Unlock()
-	return r.ID, a.persist()
+	if err := a.persistOr(snap, nil); err != nil {
+		return "", err
+	}
+	return r.ID, nil
 }
 
 func parseFillRule(data []byte) (model.FillRule, error) {
@@ -600,6 +610,7 @@ func (a *App) LinkFillList(req FillLinkReq) error {
 		return errVaultLocked
 	}
 	snap := a.snapshotLocked()
+	rd.Fill.Group = a.fillGroupLocked(rd.Fill) // (review 2026-12-04 A-10)
 	idx := -1
 	for i := range a.inv.CommandSets {
 		if a.inv.CommandSets[i].Name == name {
@@ -608,11 +619,13 @@ func (a *App) LinkFillList(req FillLinkReq) error {
 	}
 	switch {
 	case req.New && idx >= 0:
+		a.snapDropLocked(snap)
 		a.mu.Unlock()
 		return fmt.Errorf("「%s」は既にあります", name)
 	case req.New:
 		a.inv.CommandSets = append(a.inv.CommandSets, model.CommandSet{Name: name, Commands: []model.Command{}, Fill: rd.Fill})
 	case idx < 0:
+		a.snapDropLocked(snap)
 		a.mu.Unlock()
 		return fmt.Errorf("コマンドセット「%s」が見つかりません", name)
 	default:
@@ -658,6 +671,11 @@ func (a *App) RereadFillList(set string) (*FillListRead, error) {
 		return nil, errVaultLocked
 	}
 	snap := a.snapshotLocked()
+	// The group the list is of, read again; kept as it was when no one
+	// group stands out now (review 2026-12-04 A-10).
+	if rd.Fill.Group = a.fillGroupLocked(rd.Fill); rd.Fill.Group == "" {
+		rd.Fill.Group = fill.Group
+	}
 	found := false
 	for i := range a.inv.CommandSets {
 		if a.inv.CommandSets[i].Name == set {
@@ -665,10 +683,12 @@ func (a *App) RereadFillList(set string) (*FillListRead, error) {
 			found = true
 		}
 	}
-	a.mu.Unlock()
 	if !found {
+		a.snapDropLocked(snap)
+		a.mu.Unlock()
 		return nil, fmt.Errorf("コマンドセット「%s」が見つかりません", set)
 	}
+	a.mu.Unlock()
 	if err := a.persistOr(snap, nil); err != nil {
 		return nil, err
 	}
@@ -690,6 +710,53 @@ func (a *App) UnlinkFillList(set string) error {
 	}
 	a.mu.Unlock()
 	return a.persistOr(snap, nil)
+}
+
+// renameFillGroup follows a group's rename in the lists read into the sets
+// (SetFill.Group), or every run of the renamed group's devices would note
+// that the list was read for another group (review 2026-12-04 2nd B). The
+// fill is replaced, not changed in place: a snapshot taken for a failed save
+// to put back may share it.
+func renameFillGroup(inv *model.Inventory, oldName, newName string) {
+	if oldName == newName {
+		return
+	}
+	for i := range inv.CommandSets {
+		if f := inv.CommandSets[i].Fill; f != nil && f.Group == oldName {
+			c := f.Clone()
+			c.Group = newName
+			inv.CommandSets[i].Fill = c
+		}
+	}
+}
+
+// fillGroupLocked (caller holds a.mu) is the group whose devices the most
+// of the list's names are, "" when none (or devices out of any group) has
+// more than every other. (review 2026-12-04 A-10)
+func (a *App) fillGroupLocked(f *model.SetFill) string {
+	names := map[string]bool{}
+	for _, d := range f.Devices {
+		names[model.FillKey(d.Name)] = true
+	}
+	count := map[string]int{}
+	for _, d := range a.inv.Devices {
+		if names[model.FillKey(d.Name)] {
+			count[d.Group]++
+		}
+	}
+	best, bestN, tie := "", 0, false
+	for g, n := range count {
+		switch {
+		case n > bestN:
+			best, bestN, tie = g, n, false
+		case n == bestN:
+			tie = true
+		}
+	}
+	if tie {
+		return ""
+	}
+	return best
 }
 
 // checkSetFill refuses linked values a command line could not hold (a
@@ -743,7 +810,7 @@ func (a *App) PreviewFill(req RunRequest) (*FillPreview, error) {
 	}
 	p := &FillPreview{Devices: []FillDevicePreview{}}
 	for _, d := range snap.Devices {
-		p.Devices = append(p.Devices, fillDevice(setNamed(snap, d.CommandSet), d.Name))
+		p.Devices = append(p.Devices, fillDeviceIn(setNamed(snap, d.CommandSet), d.Name, d.Group))
 	}
 	return p, nil
 }
@@ -769,6 +836,16 @@ func (a *App) PreviewFillSet(set string, cmds []model.Command, device string) (*
 }
 
 func fillDevice(cs *model.CommandSet, device string) FillDevicePreview {
+	return fillDeviceOf(cs, device, "", false)
+}
+
+// fillDeviceIn is fillDevice for a device of group: a list read for another
+// group's devices adds a note (review 2026-12-04 A-10).
+func fillDeviceIn(cs *model.CommandSet, device, group string) FillDevicePreview {
+	return fillDeviceOf(cs, device, group, true)
+}
+
+func fillDeviceOf(cs *model.CommandSet, device, group string, grouped bool) FillDevicePreview {
 	fd := FillDevicePreview{Device: device}
 	if cs == nil || !model.HasFill(cs.Commands) {
 		if cs != nil {
@@ -790,6 +867,12 @@ func fillDevice(cs *model.CommandSet, device string) FillDevicePreview {
 	}
 	for _, n := range cs.Fill.Items {
 		fd.Values = append(fd.Values, n+"="+rows[0][n])
+	}
+	// The values are looked up by name alone: a device of another group
+	// with the same name as the list's gets them too — said, not stopped
+	// (review 2026-12-04 A-10).
+	if grouped && cs.Fill.Group != "" && cs.Fill.Group != group {
+		fd.Notes = append(fd.Notes, fmt.Sprintf("一覧ファイルはグループ「%s」の機器で読み込んだものです（機器名だけで値を引いています）", cs.Fill.Group))
 	}
 	// A name the list does not have is most often a slip of the hand: said
 	// by name, not as an empty value. Written {{name?}} its line is left out
@@ -875,7 +958,7 @@ func fillSets(snap *model.Inventory, req RunRequest) (map[string]*model.CommandS
 		if cs == nil || !model.HasFill(cs.Commands) {
 			continue
 		}
-		fd := fillDevice(cs, d.Name)
+		fd := fillDeviceIn(cs, d.Name, d.Group)
 		if fd.Error != "" {
 			bad = append(bad, fmt.Sprintf("%s（%s）", d.Name, fd.Error))
 			continue

@@ -150,7 +150,9 @@ function renderSchedulesView() {
   const lastMark = sc => {
     const e = sc.lastProblem;
     if (!e) return "";
-    const what = e.kind === "run" ? (e.failed ? t("失敗 {n} 台", { n: e.failed }) : t("外れた機器あり")) : schedKindLabel(e);
+    // A round that only logged in on devices whose set is gone (review
+    // 2026-12-04 A-5) is not one that left devices out.
+    const what = e.kind === "run" ? (e.failed ? t("失敗 {n} 台", { n: e.failed }) : (e.loginOnly || []).length && !(e.missing || []).length ? t("ログインのみの機器あり") : t("外れた機器あり")) : schedKindLabel(e);
     const tip = [fmtSchedTime(e.due), what, terr(e.message || "")].filter(Boolean).join(t("　"));
     return `<div class="link sc-last" data-lastlog="1" style="font-size:12px;margin-top:4px;color:${e.kind === "missed" || e.kind === "skipped" || (e.kind === "run" && !e.failed) ? "var(--warn)" : "var(--err)"};text-decoration:none" data-tip="${esc(tip)}">${esc(t("⚠ 直近: {k}", { k: what }))}</div>`;
   };
@@ -311,10 +313,11 @@ function wireScheduleEvents() {
     schedRenderTimer = setTimeout(renderSchedules, 50);
   });
   rt().EventsOn("sched:done", e => {
-    if (e.repeat && !e.last && !e.failed) return;
+    const loginOnly = (e.loginOnly || []).length ? " " + t("コマンドセットが無いためログインのみの機器: {s}", { s: e.loginOnly.join(", ") }) : "";
+    if (e.repeat && !e.last && !e.failed && !loginOnly) return;
     const missing = (e.missing || []).length ? " " + t("見つからない機器を外しました: {s}", { s: e.missing.join(", ") }) : "";
     toast((e.repeat && e.last ? t("繰り返しの予約が終わりました（成功 {a}・失敗 {b}）", { a: e.ok || 0, b: e.failed || 0 })
-      : t("予約を実行しました（成功 {a}・失敗 {b}）", { a: e.ok || 0, b: e.failed || 0 })) + missing, e.failed ? "err" : missing ? "warn" : "ok");
+      : t("予約を実行しました（成功 {a}・失敗 {b}）", { a: e.ok || 0, b: e.failed || 0 })) + missing + loginOnly, e.failed ? "err" : missing || loginOnly ? "warn" : "ok");
   });
   // A 予約 that did not run as planned (missed, skipped, refused, error,
   // stopped — the backend tells each once in a while, not every round).

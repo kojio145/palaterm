@@ -33,15 +33,19 @@ import (
 type Paste struct {
 	ctx   context.Context
 	title string
-	reqCh chan pasteReq
+	// gotCh is closed once req has arrived: a page reloaded while the one
+	// before it still waited reads p.req too, instead of the first Load
+	// taking the only copy off a channel (review 2026-12-04 B).
+	gotCh chan struct{}
 	spare bool
 
 	mu       sync.Mutex
-	req      pasteReq // what arrived on stdin
-	got      bool     // req has arrived
-	loaded   bool     // the page has it (Load)
-	answered bool     // a line has gone back on stdout
-	hidden   bool     // a spare not shown yet
+	req      pasteReq  // what arrived on stdin
+	got      bool      // req has arrived
+	loaded   bool      // the page has it (Load)
+	answered bool      // a line has gone back on stdout
+	hidden   bool      // a spare not shown yet
+	shownAt  time.Time // when it came on screen: its page drawn (Focus), or a spare's reveal (Shown)
 
 	readyOnce sync.Once // pasteLineReady goes out once
 }
@@ -71,6 +75,10 @@ type pasteReq struct {
 	CR     bool   `json:"cr"`
 	// Bcast is how many other windows get the text too (同時入力), 0 when off.
 	Bcast int `json:"bcast,omitempty"`
+	// Relay: 同時入力 is on here, so the text goes to whichever windows take
+	// keys when it is confirmed — said even when Bcast is 0 (the others
+	// still logging in, review 2026-12-04 A-14).
+	Relay bool `json:"relay,omitempty"`
 	// Single: a one-line paste, confirmed only because of 同時入力 (no
 	// Enter unless CR, whatever the remembered checkbox says).
 	Single bool `json:"single,omitempty"`
@@ -90,7 +98,11 @@ type pasteRes struct {
 }
 
 func NewPaste(title string, spare bool) *Paste {
-	p := &Paste{title: title, reqCh: make(chan pasteReq, 1), spare: spare, hidden: spare}
+	// shownAt starts zero for every window: a window that is not a spare
+	// counts from when its page has drawn the confirmation (Focus), not
+	// from the process start — WebView2 can take longer than pasteArmMs to
+	// come up, and the frame is blank until then (review 2026-12-04 2nd B).
+	p := &Paste{title: title, gotCh: make(chan struct{}), spare: spare, hidden: spare}
 	go func() {
 		sc := bufio.NewScanner(os.Stdin)
 		sc.Buffer(make([]byte, 1024*1024), 64*1024*1024) // pasted configs can be big
@@ -99,7 +111,7 @@ func NewPaste(title string, spare bool) *Paste {
 			p.mu.Lock()
 			p.req, p.got = r, true
 			p.mu.Unlock()
-			p.reqCh <- r
+			close(p.gotCh)
 			// The page shows it (Focus); this is in case it cannot.
 			if spare {
 				time.AfterFunc(pasteSpareShowWait, p.reveal)
@@ -169,8 +181,10 @@ func (p *Paste) startup(ctx context.Context) {
 	p.mu.Lock()
 	p.ctx = ctx
 	p.mu.Unlock()
-	pasteWin.fit(ctx)
+	// A spare is fitted to the screen and placed over its terminal when it
+	// shows (reveal), not here (review 2026-12-04 B).
 	if !p.spare {
+		pasteWin.fit(ctx)
 		placeNearParent(ctx, pasteWin)
 	}
 	go keepKeyboardOnWebview(ctx)
@@ -190,7 +204,25 @@ func (p *Paste) domReady(ctx context.Context) {
 // now, drawn already.
 func (p *Paste) Focus() {
 	p.reveal()
+	p.markDrawn()
 	go focusOwnWindow()
+}
+
+// markDrawn starts the on-screen clock of a window that is not a spare:
+// Focus comes once its page has built the confirmation, so from here it is
+// on screen with its text (review 2026-12-04 2nd B; a spare's clock is
+// reveal's). Once; paste:shown tells the page.
+func (p *Paste) markDrawn() {
+	p.mu.Lock()
+	mark := !p.spare && p.shownAt.IsZero()
+	if mark {
+		p.shownAt = time.Now()
+	}
+	ctx := p.ctx
+	p.mu.Unlock()
+	if mark && ctx != nil {
+		runtime.EventsEmit(ctx, "paste:shown")
+	}
 }
 
 // reveal shows a spare that has its text over its terminal; once.
@@ -205,9 +237,39 @@ func (p *Paste) reveal() {
 	if !show {
 		return
 	}
+	pasteWin.fit(ctx) // a small screen, as a window that is not a spare (startup)
 	placeHiddenOver(ctx, pasteWin, parent)
 	runtime.WindowShow(ctx)
+	p.mu.Lock()
+	p.shownAt = time.Now()
+	p.mu.Unlock()
+	// The page takes Enter and 貼り付け only a moment after this (review
+	// 2026-12-04 S-4): a hidden page's own timers cannot tell when it
+	// appeared.
+	runtime.EventsEmit(ctx, "paste:shown")
 	go focusOwnWindow()
+}
+
+// Shown is how many milliseconds the window has been on screen, -1 while
+// it is not: a window that is not a spare from its page's Focus, a spare
+// from reveal. The page asks at start, in case paste:shown went out before it
+// listened (review 2026-12-04 S-4).
+func (p *Paste) Shown() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return shownMs(p.shownAt, time.Now())
+}
+
+// shownMs is Shown for a window shown at at (zero: not shown). Pure, for
+// the tests.
+func shownMs(at, now time.Time) int64 {
+	if at.IsZero() {
+		return -1
+	}
+	if d := now.Sub(at).Milliseconds(); d > 0 {
+		return d
+	}
+	return 0
 }
 
 // isHidden: a spare not shown yet (keepForegroundWhileHidden).
@@ -230,21 +292,24 @@ func (p *Paste) Load() pasteReq {
 		}
 		p.mu.Unlock()
 		p.readyOnce.Do(func() { fmt.Fprintln(os.Stdout, pasteLineReady) })
-		r := <-p.reqCh
-		p.mu.Lock()
-		p.loaded = true
-		p.mu.Unlock()
-		return r
+		<-p.gotCh
+		return p.takeReq()
 	}
 	select {
-	case r := <-p.reqCh:
-		p.mu.Lock()
-		p.loaded = true
-		p.mu.Unlock()
-		return r
+	case <-p.gotCh:
+		return p.takeReq()
 	case <-time.After(2 * time.Second):
 		return pasteReq{}
 	}
+}
+
+// takeReq is Load's text once it has arrived (gotCh), the page marked as
+// having it.
+func (p *Paste) takeReq() pasteReq {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loaded = true
+	return p.req
 }
 
 // Submit returns the (possibly edited) text to the terminal and closes.

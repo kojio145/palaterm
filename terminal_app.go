@@ -33,6 +33,9 @@ import (
 // password arrives on stdin from the parent; if absent, the window prompts.
 type Term struct {
 	ctx       context.Context
+	// inputStop ends watchInputKinds at the first FocusReady.
+	inputStop     chan struct{}
+	inputStopOnce sync.Once
 	deviceArg string // device ID to connect to (a name from older callers)
 	label     string // what the window shows for the device: its name
 	// manual opens the transport and hands it straight to the keyboard: no
@@ -98,14 +101,14 @@ type Term struct {
 	// (the device ended its session, the line to the jump host still up):
 	// Reconnect closes it and logs in again. again marks that close, so its
 	// term:closed says so (termClosed.Again).
-	atJump bool
-	again  bool
-	pasteProc   *os.Process      // the open paste-confirmation window (ended on Lock)
-	pasteIn     io.WriteCloser   // its stdin (pasteLineDump before Lock ends it)
-	pasteInMu   sync.Mutex       // one writer on it at a time (the request, then Lock's line)
-	pasteGone   chan struct{}    // closed once it has ended (Lock waits on it)
-	pasteSent   pasteReq         // what it was handed (kept if it cannot say what it holds)
-	pasteDraft  *pasteDraft      // the paste a Lock closed, for after the unlock (memory only)
+	atJump     bool
+	again      bool
+	pasteProc  *os.Process    // the open paste-confirmation window (ended on Lock)
+	pasteIn    io.WriteCloser // its stdin (pasteLineDump before Lock ends it)
+	pasteInMu  sync.Mutex     // one writer on it at a time (the request, then Lock's line)
+	pasteGone  chan struct{}  // closed once it has ended (Lock waits on it)
+	pasteSent  pasteReq       // what it was handed (kept if it cannot say what it holds)
+	pasteDraft *pasteDraft    // the paste a Lock closed, for after the unlock (memory only)
 	// pasteSpare is a paste window started hidden ahead of the paste while
 	// this is the terminal window last in use (Focused); spareStarting: its
 	// process is being started; spareGen counts drops, so one that was
@@ -172,6 +175,7 @@ func NewTerm(device, label string, manual, direct bool) *Term {
 		runner:    runpkg.New(reg),
 		pwCh:      make(chan string, 1),
 		sizeKnown: make(chan struct{}),
+		inputStop: make(chan struct{}),
 		win:       termWin,
 	}
 	// 並べて接続 may open the window with 同時入力 on (設定 tab).
@@ -230,6 +234,9 @@ func NewTerm(device, label string, manual, direct bool) *Term {
 
 func (t *Term) startup(ctx context.Context) {
 	go keepKeyboardOnWebview(ctx)
+	// Tells a mouse move from a key until the first login is done
+	// (FocusReady, review 2026-12-04 2nd B).
+	go watchInputKinds(t.inputStop)
 	go t.watchForeground(ctx)
 	cell, ok := parseRect(os.Getenv(tileEnv))
 	// The flag and the queue under one lock (see PLACE in NewTerm): a
@@ -278,16 +285,34 @@ func (t *Term) Focus() { go focusOwnWindow() }
 // FocusReady is Focus for a login that has just finished, sinceOpenMs after
 // the window opened: a login that took longer than 2 s while the user is
 // typing or clicking in another window flashes the taskbar button instead
-// of taking the keyboard (busyElsewhere). Otherwise it is Focus.
+// of taking the keyboard (busyElsewhere). So does a quicker one when the
+// input since this window opened was in a window other than the main one
+// (busyAtLoginDone, review 2026-12-04 A-15). Otherwise it is Focus.
 func (t *Term) FocusReady(sinceOpenMs int) {
-	if sinceOpenMs > 2000 && busyElsewhere() {
+	t.stopInputWatch()
+	if pid, idle, ok := foregroundInput(); ok && busyAtLoginDone(sinceOpenMs, pid, uint32(os.Getpid()), uint32(os.Getppid()), idle, foregroundKeyIdle(idle)) {
 		go flashOwnWindow()
 		return
 	}
 	go focusOwnWindow()
 }
 
+// logFailLive: a failed write of stream is told to the window only while it
+// is the session's live log (cur, t.slog). Pure, for the tests.
+func logFailLive(cur, stream *logstore.Stream) bool {
+	return stream != nil && cur == stream
+}
+
+// stopInputWatch ends watchInputKinds (once; a Term made without NewTerm,
+// as in the tests, has none).
+func (t *Term) stopInputWatch() {
+	if t.inputStop != nil {
+		t.inputStopOnce.Do(func() { close(t.inputStop) })
+	}
+}
+
 func (t *Term) shutdown(ctx context.Context) {
+	t.endPasteWindow()
 	t.mu.Lock()
 	c, p := t.closeFn, t.pending
 	t.pending, t.pasteDraft = nil, nil
@@ -788,6 +813,23 @@ func (t *Term) attach(exp *runpkg.Expecter, dev *model.Device, settings model.Se
 		secrets = runpkg.SecretsOf(&d)
 	}
 	slog := logstore.NewStream(logPath, secrets)
+	// A write that fails stops the recording for the rest of the session:
+	// the window says so instead of reading 記録中 on (review 2026-12-04
+	// A-16).
+	//
+	// OnFail runs on a goroutine of its own and could be heard after the
+	// session's term:closed — even after the next session's term:ready,
+	// whose window then read ログ記録失敗 (review 2026-12-04 2nd B). It is
+	// told only while this stream is still the live one, and under t.mu,
+	// so it goes out before onClose's term:closed; past that, onClose's
+	// own Close error says it (before term:closed).
+	slog.OnFail(func(err error) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if logFailLive(t.slog, slog) {
+			runtime.EventsEmit(t.ctx, "term:log-failed", err.Error())
+		}
+	})
 	sink := func(b []byte) {
 		slog.Write(b)
 		runtime.EventsEmit(t.ctx, "term:data", termMsg{Device: t.label, Data: base64.StdEncoding.EncodeToString(b)})
@@ -819,7 +861,12 @@ func (t *Term) attach(exp *runpkg.Expecter, dev *model.Device, settings model.Se
 		t.again = false
 		t.mu.Unlock()
 		t.bcastReport() // no longer takes keys from the other windows
-		p, _ := slog.Close()
+		p, lerr := slog.Close()
+		if lerr != nil {
+			// Before term:closed, so its [ログ保存] line can say the file
+			// stops part way (A-16); OnFail's may come after it.
+			runtime.EventsEmit(t.ctx, "term:log-failed", lerr.Error())
+		}
 		if p == "" {
 			// Nothing was logged: the session recorded at connect time
 			// comes out of the summary again, and a folder left with no
@@ -867,12 +914,26 @@ func (t *Term) attach(exp *runpkg.Expecter, dev *model.Device, settings model.Se
 	// the jump host's shell; on a console (serial, a console server's port)
 	// it leaves the line on the device's login prompt. The window is told,
 	// and offers 再接続.
+	// The other way, the user logged in again by hand (or went on to
+	// another host) and the output rests there: the window says so no
+	// more, and takes 同時入力 again (review 2026-12-04 A-1, A-3).
 	atLogin := exp.AtLoginWatch()
-	exp.OnBackAtJump(func() {
+	exp.OnJumpChange(func() {
 		t.mu.Lock()
 		t.atJump = true
 		t.mu.Unlock()
+		t.bcastReport() // takes no keys from the other windows there (A-1)
 		runtime.EventsEmit(t.ctx, "term:jump-back", map[string]bool{"login": atLogin})
+	}, func() {
+		t.mu.Lock()
+		was := t.atJump
+		t.atJump = false
+		t.mu.Unlock()
+		if !was {
+			return
+		}
+		t.bcastReport()
+		runtime.EventsEmit(t.ctx, "term:jump-left", map[string]bool{"login": atLogin})
 	})
 	t.mu.Lock()
 	if ended {
@@ -1059,13 +1120,15 @@ func (t *Term) openPaste(raw string, withCR, single bool) error {
 		return fmt.Errorf("貼り付けの確認ウィンドウが既に開いています")
 	}
 	t.pasteOpen = true
-	relay := t.bc.join
+	// Not from a window back on the jump host's shell (bcastOut would
+	// drop it there, review 2026-12-04 A-1).
+	relay := t.bc.join && !t.atJump
 	t.mu.Unlock()
 	peers := 0
 	if relay {
 		peers = t.bcastPeers()
 	}
-	req := pasteReq{Device: t.label, Text: raw, CR: withCR, Bcast: peers, Single: single}
+	req := pasteReq{Device: t.label, Text: raw, CR: withCR, Bcast: peers, Relay: relay, Single: single}
 	// The spare when there is one and its page is up (it shows at once),
 	// handed its text here; one still starting, or one whose pipe fails
 	// (it has gone), is passed over for a new window.
@@ -1130,7 +1193,32 @@ func (t *Term) openPaste(raw string, withCR, single bool) error {
 		if ok {
 			answered = json.Unmarshal(sc.Bytes(), &res) == nil
 		}
+		// Sent as soon as the answer is read, before the window's process
+		// has ended: keys typed right after 貼り付け reached the device
+		// ahead of the text, while cmd.Wait waited (review 2026-12-04 B).
+		// The send takes its turn (sendMu) here and runs on its own: a paced
+		// paste on a console takes seconds, and the keyboard goes back to
+		// this window meanwhile, as before. A lock that came first keeps it
+		// as a draft, as below.
+		s, sendOK := pasteText(res)
+		t.mu.Lock()
+		sent := sendOK && !t.locked && t.send != nil
+		t.mu.Unlock()
+		if sent {
+			t.sendMu.Lock()
+			go func() {
+				defer t.sendMu.Unlock()
+				defer recoverGo("paste send")
+				_ = t.sendTextHeld(s, relay)
+			}()
+		}
 		_ = cmd.Wait()
+		if sent {
+			focusOwnWindow()
+			time.AfterFunc(300*time.Millisecond, func() { focusOwnWindow() })
+			runtime.EventsEmit(t.ctx, "term:paste-done", true)
+			return
+		}
 		t.mu.Lock()
 		locked := t.locked
 		t.mu.Unlock()
@@ -1150,8 +1238,7 @@ func (t *Term) openPaste(raw string, withCR, single bool) error {
 		// activating whatever it picks once the paste window is gone.
 		focusOwnWindow()
 		time.AfterFunc(300*time.Millisecond, func() { focusOwnWindow() })
-		s, ok := pasteText(res)
-		if !ok {
+		if !sendOK {
 			runtime.EventsEmit(t.ctx, "term:paste-done", false)
 			return
 		}
@@ -1462,6 +1549,11 @@ func (t *Term) SendReply(dataB64 string) error {
 func (t *Term) sendText(s string, relay bool) error {
 	t.sendMu.Lock()
 	defer t.sendMu.Unlock()
+	return t.sendTextHeld(s, relay)
+}
+
+// sendTextHeld is sendText with sendMu held by the caller.
+func (t *Term) sendTextHeld(s string, relay bool) error {
 	t.mu.Lock()
 	send, locked := t.send, t.locked
 	t.mu.Unlock()
@@ -1582,6 +1674,18 @@ func (t *Term) Lock() {
 	// The log viewer opened from this window shows the session: it goes
 	// with the lock too.
 	closeViewerWindows()
+}
+
+// endPasteWindow ends the paste confirmation this window opened, if one is
+// open: it outlived the terminal window it belonged to, and 貼り付け there
+// had nowhere to go (review 2026-12-04 B). For shutdown and closeAndQuit.
+func (t *Term) endPasteWindow() {
+	t.mu.Lock()
+	pp := t.pasteProc
+	t.mu.Unlock()
+	if pp != nil {
+		_ = pp.Kill()
+	}
 }
 
 // IsLocked lets the page show the lock screen for a lock that arrived before
@@ -1737,6 +1841,7 @@ func (t *Term) closeAndQuit() {
 	t.pasteDraft = nil
 	ctx := t.ctx
 	t.mu.Unlock()
+	t.endPasteWindow()
 	t.closeSession(termCloseWait)
 	if ctx != nil {
 		runtime.Quit(ctx)

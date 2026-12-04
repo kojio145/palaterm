@@ -153,6 +153,15 @@ func runChildWindow(w childWindow) {
 	}
 	bg := w.bg
 	err := wails.Run(&options.App{
+		// A file dragged onto a window from outside is not taken: the page
+		// would otherwise navigate to it (WebView2's default), leaving the
+		// window blank with its session alive (review 2026-12-04 2nd A-8).
+		// Drags inside the page (cards, rows) are not affected.
+		// Note: on Windows, Wails v2.9.2 applies this before WebView2 is
+		// created, so it has no effect there; the drop is actually refused
+		// by guardOutsideDrops in frontend/dist/terminal.js (review
+		// 2026-12-04 3rd B). Kept for the platforms where it does apply.
+		DragAndDrop: &options.DragAndDrop{DisableWebViewDrop: true},
 		StartHidden: w.hidden,
 		AlwaysOnTop: w.onTop,
 		Title:       w.title,
@@ -272,11 +281,20 @@ func runMainApp() {
 	}
 	app := NewApp()
 	err := wails.Run(&options.App{
-		Title:     "PalaTerm",
-		Width:     mainWin.W,
-		Height:    mainWin.H,
-		MinWidth:  mainWin.MinW,
-		MinHeight: mainWin.MinH,
+		// A file dragged onto a window from outside is not taken: the page
+		// would otherwise navigate to it (WebView2's default), leaving the
+		// window blank with its session alive (review 2026-12-04 2nd A-8).
+		// Drags inside the page (cards, rows) are not affected.
+		// Note: on Windows, Wails v2.9.2 applies this before WebView2 is
+		// created, so it has no effect there; the drop is actually refused
+		// by guardOutsideDrops in frontend/dist/terminal.js (review
+		// 2026-12-04 3rd B). Kept for the platforms where it does apply.
+		DragAndDrop: &options.DragAndDrop{DisableWebViewDrop: true},
+		Title:       "PalaTerm",
+		Width:       mainWin.W,
+		Height:      mainWin.H,
+		MinWidth:    mainWin.MinW,
+		MinHeight:   mainWin.MinH,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
@@ -313,11 +331,20 @@ func runTerminalWindow(device, label string, manual, direct bool) {
 	// a remembered size from a larger screen is shrunk to this one.
 	t.win = openSize(termWin, w, h)
 	err := wails.Run(&options.App{
-		Title:     title,
-		Width:     w,
-		Height:    h,
-		MinWidth:  termWin.MinW,
-		MinHeight: termWin.MinH,
+		// A file dragged onto a window from outside is not taken: the page
+		// would otherwise navigate to it (WebView2's default), leaving the
+		// window blank with its session alive (review 2026-12-04 2nd A-8).
+		// Drags inside the page (cards, rows) are not affected.
+		// Note: on Windows, Wails v2.9.2 applies this before WebView2 is
+		// created, so it has no effect there; the drop is actually refused
+		// by guardOutsideDrops in frontend/dist/terminal.js (review
+		// 2026-12-04 3rd B). Kept for the platforms where it does apply.
+		DragAndDrop: &options.DragAndDrop{DisableWebViewDrop: true},
+		Title:       title,
+		Width:       w,
+		Height:      h,
+		MinWidth:    termWin.MinW,
+		MinHeight:   termWin.MinH,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},

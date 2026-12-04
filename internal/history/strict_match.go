@@ -331,18 +331,65 @@ func (s *scope) find(typed []string, mode matchMode) string {
 			}
 		}
 	}
+	// An ACL entry the device lists with its sequence number ("10 permit
+	// …" for a typed "permit …"), or typed with one the listing leaves out:
+	// the number is not part of the setting (review 2026-12-04 2nd B).
+	ts := dropSeq(typed)
+	for _, exact := range []bool{true, false} {
+		for _, l := range s.lines {
+			cand := strings.Fields(l)
+			cs := dropSeq(cand)
+			if len(ts) == len(typed) && len(cs) == len(cand) {
+				continue // neither has a number: tried above
+			}
+			if len(ts) < len(typed) && len(cs) < len(cand) && typed[0] != cand[0] {
+				continue // both numbered, other numbers: another entry
+			}
+			if tokMatchOpt(ts, cs, mode, exact) {
+				return l
+			}
+		}
+	}
 	return ""
 }
 
-// countPrefix counts the lines of s that start with the typed words.
+// aclAction: the words an ACL entry starts with after its sequence number.
+var aclAction = map[string]bool{"permit": true, "deny": true, "remark": true}
+
+// dropSeq is an ACL entry without its leading sequence number ("10 permit
+// ip any any" → "permit ip any any"); any other line as it is.
+func dropSeq(t []string) []string {
+	if len(t) < 2 || !aclAction[t[1]] {
+		return t
+	}
+	for _, r := range t[0] {
+		if r < '0' || r > '9' {
+			return t
+		}
+	}
+	return t[1:]
+}
+
+// countPrefix counts the lines of s that start with the typed words (an
+// ACL entry with or without its sequence number, see find).
 func (s *scope) countPrefix(typed []string) int {
 	if s == nil {
 		return 0
 	}
+	ts := dropSeq(typed)
 	n := 0
 	for _, l := range s.lines {
-		if tokMatch(typed, strings.Fields(l), trailing) {
+		cand := strings.Fields(l)
+		if tokMatch(typed, cand, trailing) {
 			n += s.count[l]
+			continue
+		}
+		cs := dropSeq(cand)
+		switch {
+		case len(ts) == len(typed) && len(cs) < len(cand) && tokMatch(ts, cs, trailing):
+			n += s.count[l] // "no permit …" against a listed "10 permit …"
+		case len(ts) < len(typed) && len(cs) == len(cand) && len(ts) > 1 && tokMatch(ts, cs, trailing):
+			n += s.count[l] // "no 10 permit …" against a listing without numbers
 		}
 	}
 	return n
@@ -747,7 +794,7 @@ func StrictVerifyLogs(workLogs []string, beforeLog, afterLog string) StrictResul
 		}
 		return false
 	}
-	cmds, fgHeads, typed := extractTypedAll(workLogs, isHead)
+	cmds, fgHeads, typed := extractTypedNamed(workLogs, isHead, deviceNames(beforeLog, afterLog))
 	for i := range cmds {
 		if cmds[i].scope() != "" {
 			cmds[i].blocks = parentHeads(cmds[i], before, after)

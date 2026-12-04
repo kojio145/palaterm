@@ -3,6 +3,7 @@ package runner
 import (
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,17 +40,71 @@ func backAtJump(tail, prompt string) bool {
 	if line == "" {
 		return false
 	}
-	if distinctPrompt(prompt) {
-		return line == prompt
-	}
-	if line != prompt {
-		return false
-	}
 	text := reEscape.ReplaceAllString(tail, "")
 	if i := strings.LastIndexAny(text, "\r\n"); i >= 0 {
 		text = text[:i]
 	}
+	if distinctPrompt(prompt) {
+		if line == prompt {
+			return true
+		}
+		// The same jump host's shell with its prompt changed since the
+		// login ("cd /tmp": "[ops@jump1 tmp]$", "sudo -i": "[root@jump1 ~]#"),
+		// once the session to the device has ended: its closing line is
+		// asked for, as for a bare prompt (second final review 2026-12-04
+		// A-1).
+		return sameJumpHost(line, prompt) && rePromptEnd.MatchString(line) && reHopClosed.MatchString(text)
+	}
+	if line != prompt {
+		return false
+	}
 	return reHopClosed.MatchString(text)
+}
+
+// rePromptEnd is the last character of a shell's or device's prompt line
+// ("lab-sw1#", "lab-sw1>", "[ops@srv1 ~]$", "ops@host>", "[~lab]",
+// a csh's "%"). A line the output rests on that does not end in one is a
+// question (Username:, Password:, [sudo] password for ops:) or a log line
+// that came between, not a place someone logged in to.
+var rePromptEnd = regexp.MustCompile(`[#>$%\]]$`)
+
+// reLoginTyped is a login name asked for, with what is typed so far
+// ("Username: op", "lab1 login: ops"); rePassAsked a password or passphrase
+// asked for (not echoed: the line ends on the question).
+var (
+	reLoginTyped = regexp.MustCompile(`(?i)(?:^|\s)(?:login|username|user name)\s*:\s*\S*$`)
+	rePassAsked  = regexp.MustCompile(`(?i)(?:password|passcode|passphrase|パスワード)[^#>$%\]]*[:：]$`)
+)
+
+// atLoginStep reports that line, the line the output rests on, is a login
+// still under way (a name or a password asked for).
+func atLoginStep(line string) bool {
+	if reLoginTyped.MatchString(line) && !reLastLogin.MatchString(line) {
+		return true
+	}
+	return rePassAsked.MatchString(line) || rePressReturn.MatchString(line)
+}
+
+// reJumpUserHost finds "user@host" in a prompt line; reLeadHost a prompt's
+// leading host name ("jump1#", "[jump1 ~]$", "jump1:~$").
+var (
+	reJumpUserHost = regexp.MustCompile(`[\w.-]+@([\w.-]+)`)
+	reLeadHost     = regexp.MustCompile(`^\[?([A-Za-z0-9][\w.-]*)`)
+)
+
+// sameJumpHost reports that line is a prompt of the host whose prompt line
+// at the login was prompt, its directory or user changed since: the same
+// "@host" in it when prompt names a user@host, else the same leading host
+// name. Another host ("[ops@srv1 ~]$", "jump1-sw#") is not it.
+func sameJumpHost(line, prompt string) bool {
+	if m := reJumpUserHost.FindStringSubmatch(prompt); m != nil {
+		return regexp.MustCompile(`@` + regexp.QuoteMeta(m[1]) + `(?:[^\w.-]|$)`).MatchString(line)
+	}
+	m := reLeadHost.FindStringSubmatch(prompt)
+	if m == nil || len(m[1]) < 2 {
+		return false
+	}
+	return regexp.MustCompile(`^\[?` + regexp.QuoteMeta(m[1]) + `(?:[^\w.-]|$)`).MatchString(line)
 }
 
 // setJumpPrompt records the prompt line of the jump host the device was
@@ -64,10 +119,73 @@ func (e *expecter) setJumpPrompt(prompt string) {
 // an interactive session comes back to the jump host's shell (backAtJump),
 // or, on a session reached without jump hosts, rests on the device's login
 // prompt (loggedOutAtLogin; AtLoginWatch tells which).
-func (e *expecter) OnBackAtJump(fn func()) {
+func (e *expecter) OnBackAtJump(fn func()) { e.OnJumpChange(fn, nil) }
+
+// OnJumpChange is OnBackAtJump with left as well: called, from a timer, once
+// the output that followed has come to rest on a line of its own that is
+// not the jump host's shell or the login prompt — the user logged in again
+// by hand, or went on from there to another host — so the window stops
+// saying 踏み台に戻りました / ログイン画面に戻りました (review 2026-12-04 A-3).
+// Each call reads the state as it is then (jumpBack), so the last one says
+// what holds now.
+func (e *expecter) OnJumpChange(back, left func()) {
 	e.mu.Lock()
-	e.jumpFn = fn
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	if back == nil {
+		e.jumpFn = nil
+		return
+	}
+	// deliver keeps "read the state" and "tell the window" together: the
+	// read loop (back) and settleLeave's timer (left) call this from two
+	// goroutines, and a timer that read "left" and was overtaken by the
+	// read loop's back() delivered its left() last — the window dropped
+	// 踏み台に戻りました and took 同時入力 again while the line sat on the
+	// jump host (second final review 2026-12-04, B). Held across the call,
+	// whichever reads second also delivers second, so the last word is the
+	// state as it is. Not e.mu: back/left may take their own locks and
+	// must not run under the expecter's.
+	var deliver sync.Mutex
+	e.jumpFn = func() {
+		deliver.Lock()
+		defer deliver.Unlock()
+		e.mu.Lock()
+		at := e.jumpBack
+		e.mu.Unlock()
+		if at {
+			back()
+		} else if left != nil {
+			left()
+		}
+	}
+}
+
+// settleLeave has the window told that the output left the jump host's
+// shell (or the login prompt) once it has rested loginSettle on a line
+// that is not empty and that stay does not claim (a line still typed on the
+// jump host's prompt): seq is the chunk that left it (review 2026-12-04
+// A-3). An empty line (a console's log message ending in a new line while
+// the device still waits at its login prompt) leaves it as it is.
+func (e *expecter) settleLeave(seq uint64, stay func(line string) bool) {
+	time.AfterFunc(loginSettle, func() {
+		e.mu.Lock()
+		line := currentLine(e.jumpTail)
+		// Left only for a prompt line that is not still a login step
+		// (second final review 2026-12-04 A-1: a name half typed at
+		// Username:, a Password: question, a log line after Press RETURN
+		// cleared 踏み台に戻りました / ログイン画面に戻りました and gave the
+		// window back to 同時入力).
+		clear := e.loginSeq == seq && e.jumpBack && e.jumpFn != nil && !e.closed &&
+			line != "" && rePromptEnd.MatchString(line) && !atLoginStep(line) &&
+			(stay == nil || !stay(line))
+		if clear {
+			e.jumpBack = false
+		}
+		fn := e.jumpFn
+		e.mu.Unlock()
+		if clear {
+			fn()
+		}
+	})
 }
 
 // A serial console holds no session either: when the device logs the user
@@ -147,13 +265,28 @@ func (e *expecter) watchJump(chunk []byte) {
 		e.watchLoginLocked()
 		return
 	}
+	e.loginSeq++
+	seq := e.loginSeq
 	back := backAtJump(e.jumpTail, e.jumpPrompt)
 	fire := back && !e.jumpBack
-	e.jumpBack = back
+	// Off the jump host's shell: told only once the output rests elsewhere
+	// (settleLeave), not at the first key typed on it (review 2026-12-04 A-3).
+	leave := !back && e.jumpBack
+	if back {
+		e.jumpBack = true
+	}
+	prompt := e.jumpPrompt
 	fn := e.jumpFn
 	e.mu.Unlock()
 	if fire {
 		fn()
+	}
+	if leave {
+		// Still the jump host: typing on its prompt, or its prompt changed
+		// (cd, sudo -i) (second final review 2026-12-04 A-1).
+		e.settleLeave(seq, func(line string) bool {
+			return strings.HasPrefix(line, prompt) || (distinctPrompt(prompt) && sameJumpHost(line, prompt))
+		})
 	}
 }
 
@@ -164,11 +297,14 @@ func (e *expecter) watchLoginLocked() {
 	e.loginSeq++
 	seq := e.loginSeq
 	back := loggedOutAtLogin(e.jumpTail)
-	if !back {
-		e.jumpBack = false
-	}
+	// Off the login prompt: jumpBack stays until the output rests elsewhere
+	// (settleLeave), which tells the window too (review 2026-12-04 A-3).
+	leave := !back && e.jumpBack
 	arm := back && !e.jumpBack
 	e.mu.Unlock()
+	if leave {
+		e.settleLeave(seq, nil)
+	}
 	if !arm {
 		return
 	}

@@ -109,6 +109,9 @@ const (
 	// A copy INTO the startup / running config (any prefix: "copy run
 	// sta") or onto device storage (overwriting a boot image).
 	writeCopy = `cop(y)?\s+\S+\s+(st(a(r(t)?)?)?|ru(n)?|nvram:|system:|(boot|sup-boot|usb)?flash\d*:|disk\d*:|slot\d*:|bootdisk:)|archive\s+(download-sw|upload-sw|tar\s+/x)`
+	// Linux "tee FILE" as a command of its own: "… | sudo tee /etc/hosts"
+	// (the "| tee" without sudo is reRedirect's).
+	writeLinux = `tee\s`
 
 	// --- Changing a setting (commands that betray intent even alone) ---
 
@@ -144,7 +147,7 @@ var rules = []rule{
 	{startsWith(configModeCommon, configModeComware, configModeShell), ReasonConfigMode},
 	{startsWith(reloadCommon, reloadCiscoShort, reloadCisco, reloadRequest, reloadFortiOS, reloadOthers, reloadLinux), ReasonReload},
 	{startsWith(eraseCommon, eraseCiscoShort, eraseRequest, eraseComware, eraseFortiOS, eraseLinux), ReasonErase},
-	{startsWith(writeCommon, writeCopy), ReasonWrite},
+	{startsWith(writeCommon, writeCopy, writeLinux), ReasonWrite},
 	{startsWith(changeCisco, changeComware, changeFortiOS, changeYamaha, changeOthers, changeLinux), ReasonInterface},
 	{startsWith(commitCommon), ReasonCommit},
 }
@@ -234,8 +237,260 @@ func pieces(text string) []string {
 
 // checkOne is the reason one command (no key tokens) changes the device,
 // or "".
+//
+// The line is read whole first, as always. A shell line that strings
+// commands together ("cd /tmp && rm -rf work", "ls; reboot") or names the
+// program by its path ("/sbin/reboot", "sudo /usr/sbin/shutdown -r now",
+// "nohup reboot &") hid the change behind a harmless first word: each
+// command of it is then read on its own too (review 2026-12-04 B).
+//
+// A command another one runs is read as well: the string of "sh -c '…'"
+// and what "ssh host …" runs on the far end (innerCommand), and the program
+// "xargs" runs with no argument written ("ls | xargs rm": xargs supplies
+// them) — review 2026-12-04 final2 B.
 func checkOne(text string) string {
-	probe := strip(text)
+	return checkDepth(text, 0)
+}
+
+// maxInner bounds the commands read inside commands ("ssh h sh -c '…'").
+const maxInner = 3
+
+func checkDepth(text string, depth int) string {
+	if reason := checkProbe(strip(text)); reason != "" {
+		return reason
+	}
+	for _, c := range shellCommands(text) {
+		probe, wrapped := unwrap(c.text)
+		// The right of a "|" is a filter ("show run | include reload|reboot",
+		// "display cur | include z"): read only when it runs a command of its
+		// own ("| xargs reboot", "| sudo …").
+		if c.piped && !wrapped {
+			continue
+		}
+		if reason := checkProbe(probe); reason != "" {
+			return reason
+		}
+		// A program alone after a wrapper ("xargs rm"): its arguments come
+		// from elsewhere, and the rules that want one ("rm\s") must see it.
+		if wrapped && !strings.ContainsAny(probe, " \t") {
+			if reason := checkProbe(probe + " "); reason != "" {
+				return reason
+			}
+		}
+	}
+	if depth >= maxInner {
+		return ""
+	}
+	// Split again, minding quotes: the string "sh -c" or "ssh" takes is
+	// quoted as one, separators and all ("sh -c 'ls; reboot'").
+	for _, c := range quotedCommands(text) {
+		probe, wrapped := unwrap(c.text)
+		if c.piped && !wrapped {
+			continue
+		}
+		if inner, ok := innerCommand(probe); ok {
+			if reason := checkDepth(inner, depth+1); reason != "" {
+				return reason
+			}
+		}
+	}
+	return ""
+}
+
+// quotedCommands is shellCommands with separators inside quotes ('…' or
+// "…") left alone. An unclosed quote runs to the end of the line.
+func quotedCommands(text string) []shellCmd {
+	var out []shellCmd
+	var quote byte
+	start, piped := 0, false
+	add := func(end int) {
+		if p := strings.TrimSpace(text[start:end]); p != "" {
+			out = append(out, shellCmd{p, piped})
+		}
+	}
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		switch {
+		case quote != 0:
+			if b == quote {
+				quote = 0
+			}
+		case b == '\'' || b == '"':
+			quote = b
+		case b == ';':
+			add(i)
+			start, piped = i+1, false
+		case (b == '&' || b == '|') && i+1 < len(text) && text[i+1] == b:
+			add(i)
+			start, piped = i+2, false
+			i++
+		case b == '|':
+			add(i)
+			start, piped = i+1, true
+		}
+	}
+	add(len(text))
+	return out
+}
+
+// reShellC is a shell given its command as a string: "sh -c …", "/bin/sh
+// -c", "dash -ec …" (bash alone is config mode already, see configModeShell).
+var reShellC = regexp.MustCompile(`(?i)^(?:ba|da|z|k|a)?sh\s+(?:-[a-z]+\s+)*?-[a-z]*c[a-z]*\s+(\S.*)$`)
+
+// sshArgOpts are the OpenSSH options that take a value ("-p 22", "-l ops").
+const sshArgOpts = "BbcDEeFIiJLlmOopQRSWw"
+
+// sshKeywords open what network OSes take after "ssh host" (Junos
+// "interface", "routing-instance", "source-address"; NX-OS / IOS-XR "vrf";
+// "source-interface"): options of their ssh, not a command to run there.
+var sshKeywords = map[string]bool{
+	"bypass-routing": true, "inet": true, "inet6": true, "interface": true,
+	"routing-instance": true, "source-address": true, "user": true,
+	"logical-system": true, "vrf": true, "source-interface": true, "port": true,
+	// IOS-XR "ssh host username ops", "cipher", "source-ip" (review
+	// 2026-12-04 3rd B-1).
+	"username": true, "cipher": true, "source": true, "source-ip": true,
+}
+
+// innerCommand is the command line probe has run by another program: the
+// string of "sh -c" (its first argument) and what "ssh [options] host"
+// runs on the far end. ok is false when probe runs no such command.
+func innerCommand(probe string) (string, bool) {
+	if m := reShellC.FindStringSubmatch(probe); m != nil {
+		return firstArg(m[1]), true
+	}
+	f := strings.Fields(probe)
+	if len(f) < 3 || !strings.EqualFold(f[0], "ssh") {
+		return "", false
+	}
+	i := 1
+	for i < len(f) && strings.HasPrefix(f[i], "-") && len(f[i]) > 1 {
+		opt := f[i]
+		i++
+		if len(opt) == 2 && strings.ContainsRune(sshArgOpts, rune(opt[1])) {
+			i++ // "-p 22": the value follows
+		}
+	}
+	i++ // the host
+	if i >= len(f) || sshKeywords[strings.ToLower(f[i])] {
+		return "", false
+	}
+	// The rest of the line from that word on, quotes as written.
+	rest := probe
+	for k := 0; k < i; k++ {
+		rest = strings.TrimSpace(rest)
+		rest = rest[len(f[k]):]
+	}
+	rest = strings.TrimSpace(rest)
+	if rest[0] == '\'' || rest[0] == '"' {
+		return firstArg(rest), true
+	}
+	return rest, true
+}
+
+// firstArg is the shell word s starts with: the text inside its quotes, or
+// up to the first blank.
+func firstArg(s string) string {
+	if s == "" {
+		return ""
+	}
+	if q := s[0]; q == '\'' || q == '"' {
+		if j := strings.IndexByte(s[1:], q); j >= 0 {
+			return s[1 : 1+j]
+		}
+		return s[1:]
+	}
+	if j := strings.IndexAny(s, " \t"); j >= 0 {
+		return s[:j]
+	}
+	return s
+}
+
+// shellCmd is one command of a shell line: piped when it reads the output
+// of the one before ("|").
+type shellCmd struct {
+	text  string
+	piped bool
+}
+
+// reShellSep is what ends one command of a shell line and starts another.
+var reShellSep = regexp.MustCompile(`;|&&|\|\||\|`)
+
+// shellCommands splits a line on ";", "&&", "||" and "|" (quotes are not
+// read: a separator inside them gives a false alarm, never a miss).
+func shellCommands(text string) []shellCmd {
+	var out []shellCmd
+	start, piped := 0, false
+	for _, loc := range append(reShellSep.FindAllStringIndex(text, -1), []int{len(text), len(text)}) {
+		if p := strings.TrimSpace(text[start:loc[0]]); p != "" {
+			out = append(out, shellCmd{p, piped})
+		}
+		piped = loc[1]-loc[0] == 1 && loc[0] < len(text) && text[loc[0]] == '|'
+		start = loc[1]
+	}
+	return out
+}
+
+// fortiExec is what FortiGate's "exec" (execute) takes that would read as
+// a change of its own once "exec" were dropped: there "exec" is not the
+// shell's.
+var fortiExec = regexp.MustCompile(`(?i)^exec\s+(interface|router|clear)(\s|$)`)
+
+// unwrap strips what only starts the program — the run-as prefixes (strip),
+// "nohup", "env" (its options and NAME=value), "time", "exec", "xargs" (its
+// options) — and the directory of a program named by path ("/sbin/reboot"
+// is "reboot"; "/interface" alone is a RouterOS menu, left as is). wrapped
+// says something was stripped.
+func unwrap(text string) (string, bool) {
+	wrapped := false
+	for {
+		before := text
+		if s := strip(text); s != text {
+			text = s
+		}
+		f := strings.Fields(text)
+		if len(f) == 0 {
+			return text, wrapped
+		}
+		skip := 0
+		switch strings.ToLower(f[0]) {
+		case "nohup", "time":
+			skip = 1
+		case "exec":
+			if !fortiExec.MatchString(text) {
+				skip = 1
+			}
+		case "env":
+			skip = 1
+			for skip < len(f) && (strings.HasPrefix(f[skip], "-") || strings.Contains(f[skip], "=")) {
+				skip++
+			}
+		case "xargs":
+			skip = 1
+			for skip < len(f) && strings.HasPrefix(f[skip], "-") {
+				switch f[skip] {
+				case "-I", "-i", "-n", "-L", "-l", "-P", "-s", "-d", "-E", "-a":
+					skip++
+				}
+				skip++
+			}
+		}
+		if skip > 0 && skip < len(f) {
+			text = strings.Join(f[skip:], " ")
+		} else if i := strings.LastIndex(f[0], "/"); i > 0 && i < len(f[0])-1 {
+			f[0] = f[0][i+1:]
+			text = strings.Join(f, " ")
+		}
+		if text == before {
+			return text, wrapped
+		}
+		wrapped = true
+	}
+}
+
+// checkProbe is the reason a command, its run-as prefixes stripped,
+// changes the device, or "".
+func checkProbe(probe string) string {
 	if reads.MatchString(probe) {
 		return ""
 	}

@@ -103,7 +103,7 @@ func detectFamily(cfg []string, osType string) (string, string) {
 	case strings.Contains(lo, "cisco") || strings.Contains(lo, "ios") || strings.Contains(lo, "alaxala") || strings.Contains(lo, "aruba") || strings.Contains(lo, "allied") || strings.Contains(lo, "nec-ix") || strings.Contains(lo, "nxos"):
 		return "cisco", "osType"
 	}
-	var fgConfig, fgEnd, edits, setLines, braces, yam, bang, iface, host, nonEmpty, hash, cw, ciscoish int
+	var fgConfig, fgEnd, edits, setLines, braces, yam, yamOnly, bang, iface, host, nonEmpty, hash, cw, ciscoish int
 	for _, l := range cfg {
 		t := strings.TrimSpace(l)
 		if t == "" {
@@ -129,8 +129,14 @@ func detectFamily(cfg []string, osType string) (string, string) {
 		for _, p := range []string{"ip route ", "ip filter ", "pp select ", "tunnel select ", "administrator "} {
 			if strings.HasPrefix(lt, p) {
 				yam++
+				if p != "ip route " {
+					yamOnly++
+				}
 				break
 			}
+		}
+		if yamahaIfLine.MatchString(lt) {
+			yamOnly++
 		}
 		switch {
 		case t == "!":
@@ -160,7 +166,9 @@ func detectFamily(cfg []string, osType string) (string, string) {
 		return "fortigate", "content"
 	case nonEmpty > 0 && (setLines*2 >= nonEmpty || braces >= 2):
 		return "junos", "content"
-	case yam >= 3 && bang == 0:
+	case yam >= 3 && bang == 0 && yamOnly > 0:
+		// "ip route" alone is Cisco's too (NX-OS lists no "!"): Yamaha
+		// needs a line of its own as well (review 2026-12-04 2nd A-5).
 		return "yamaha", "content"
 	case hash >= 2 && cw > 0 && bang == 0:
 		// Comware / VRP: "#" between sections, sysname, undo.
@@ -459,6 +467,12 @@ var overwriteKeys = []string{
 	"port link-type", "port link-mode", "port access vlan", "port trunk pvid vlan", "port hybrid pvid vlan", "header", "jumboframe enable", "stp edged-port", "link-aggregation mode",
 }
 
+// subKeyed: overwriteKeys whose next word names one of several settings
+// the device keeps side by side — storm-control's broadcast / multicast /
+// unicast / action, Comware's header motd / login / shell / incoming. Only
+// the same next word is the same setting.
+var subKeyed = map[string]bool{"storm-control": true, "header": true}
+
 // keyPhrase: the leading keywords of a setting ("ip address 192.0.2.1
 // 255.255.255.0" → "ip address"), lower-cased.
 func keyPhrase(line string) string {
@@ -494,7 +508,19 @@ func overwriteSetting(a, b string) bool {
 		}
 	}
 	both := func(p string) bool {
-		return (ka == p || strings.HasPrefix(ka, p+" ")) && (kb == p || strings.HasPrefix(kb, p+" "))
+		if !((ka == p || strings.HasPrefix(ka, p+" ")) && (kb == p || strings.HasPrefix(kb, p+" "))) {
+			return false
+		}
+		if subKeyed[p] {
+			// The word after the key names one of several settings
+			// ("storm-control broadcast …" and "storm-control multicast …"):
+			// another word is another setting, which A's line leaves in
+			// place (review 2026-12-04 2nd B).
+			if firstWords(ka[len(p):], 1) != firstWords(kb[len(p):], 1) {
+				return false
+			}
+		}
+		return true
 	}
 	for _, p := range singleValued {
 		if both(strings.Join(p, " ")) {
@@ -706,7 +732,7 @@ func (w *cmdWriter) ciscoBlock(n *cnode, depth int) {
 	}
 	c := chunk{phase: phOther, sub: 9}
 	c.lines = append(c.lines, w.ctx(head, n.row))
-	var nos, rest []CmdLine
+	var nos, rest, own []CmdLine
 	vlanRows := w.allowedVlanRows(n)
 	for _, k := range n.kids {
 		if !k.changed(lines) || vlanRows[k.row] {
@@ -725,6 +751,7 @@ func (w *cmdWriter) ciscoBlock(n *cnode, depth int) {
 		if !ok {
 			continue
 		}
+		own = append(own, cl...)
 		for _, l := range cl {
 			if strings.HasPrefix(strings.TrimSpace(l.Text), "no ") {
 				nos = append(nos, l)
@@ -755,6 +782,7 @@ func (w *cmdWriter) ciscoBlock(n *cnode, depth int) {
 			body = append(body, w.note(strings.TrimSpace(lines[k.row].A), "vrf / switchport の切替で消えるアドレスを入れ直す", k.row))
 		}
 	}
+	body = append(body, w.neighborReentry(n, own)...)
 	if len(body) == 0 {
 		return
 	}
@@ -912,6 +940,48 @@ func exitFor(head string, depth int) string {
 		return ind + "exit-address-family"
 	}
 	return ind + "exit"
+}
+
+// noNeighborAS: "no neighbor X remote-as …", which on IOS removes the whole
+// neighbor (its update-source, route-map, address-family activate …).
+var noNeighborAS = regexp.MustCompile(`(?i)^\s*no neighbor (\S+) remote-as\b`)
+
+// neighborReentry: when the block's own commands (own: its leaf rows', not
+// a sub-block's, which lists its own) take a neighbor away with "no
+// neighbor X remote-as" (its remote-as changed), the neighbor's other lines
+// A has and B kept go with it. They are listed to put back by hand, as the
+// addresses a vrf / switchport change wipes are (review 2026-12-04 2nd A-6).
+func (w *cmdWriter) neighborReentry(n *cnode, own []CmdLine) []CmdLine {
+	ids := map[string]bool{}
+	for _, l := range own {
+		if m := noNeighborAS.FindStringSubmatch(l.Text); m != nil {
+			ids[strings.ToLower(m[1])] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	lines := w.res.Lines
+	var out []CmdLine
+	var walk func(n *cnode, path string)
+	walk = func(n *cnode, path string) {
+		for _, k := range n.kids {
+			t := strings.TrimSpace(lines[k.row].A)
+			if k.head {
+				walk(k, path+t+" / ")
+				continue
+			}
+			if lines[k.row].Kind != "=" {
+				continue
+			}
+			f := strings.Fields(t)
+			if len(f) >= 3 && strings.EqualFold(f[0], "neighbor") && ids[strings.ToLower(f[1])] && !strings.EqualFold(f[2], "remote-as") {
+				out = append(out, w.note(path+t, "no neighbor … remote-as で消える neighbor の設定を入れ直す", k.row))
+			}
+		}
+	}
+	walk(n, "")
+	return out
 }
 
 // ciscoLeaf turns one changed row into its command(s).
@@ -1487,6 +1557,10 @@ func junosSub(cmd string, deleting bool) int {
 	return 1
 }
 
+// yamahaIfLine: a Yamaha interface setting ("ip lan1 address …", "ip pp
+// …", "ip tunnel …"), a line no Cisco-style listing has.
+var yamahaIfLine = regexp.MustCompile(`^ip (lan\d+|pp|tunnel) `)
+
 // ---- yamaha ----
 
 func (w *cmdWriter) yamaha() {
@@ -1642,8 +1716,9 @@ func (w *cmdWriter) comwareBlock(n *cnode) {
 	c := chunk{phase: phOther, sub: 5}
 	c.lines = append(c.lines, w.ctx(head, n.row))
 	var undos, rest []CmdLine
+	trunkRows := w.comwareTrunkRows(n)
 	for _, k := range n.kids {
-		if !k.changed(lines) {
+		if !k.changed(lines) || trunkRows[k.row] {
 			continue
 		}
 		if k.head {
@@ -1667,6 +1742,13 @@ func (w *cmdWriter) comwareBlock(n *cnode) {
 			}
 		}
 	}
+	for _, l := range w.comwareTrunkLines(n, trunkRows) {
+		if strings.HasPrefix(strings.TrimSpace(l.Text), "undo ") {
+			undos = append(undos, l)
+		} else {
+			rest = append(rest, l)
+		}
+	}
 	body := append(undos, rest...)
 	if len(body) == 0 {
 		return
@@ -1686,6 +1768,9 @@ func (w *cmdWriter) comwareLeaf(row int) ([]CmdLine, bool) {
 	case "-":
 		return []CmdLine{w.line(a, row)}, true
 	case "~":
+		if out, ok := w.comwareTrunkVlans(a, b, row); ok {
+			return out, len(out) > 0
+		}
 		if overwriteSetting(ta, tb) || strings.EqualFold(strings.TrimSpace(undoToggle(tb)), ta) {
 			return []CmdLine{w.line(a, row)}, true
 		}
@@ -1694,7 +1779,207 @@ func (w *cmdWriter) comwareLeaf(row int) ([]CmdLine, bool) {
 	return nil, false
 }
 
+// cwTrunkVlans: Comware's "port trunk permit vlan 10 20 to 30" and VRP's
+// "port trunk allow-pass vlan …", whose VLANs add up and come off one by
+// one ("undo port trunk permit vlan 30" takes 30 only). "all" is 1-4094.
+var cwTrunkVlans = regexp.MustCompile(`(?i)^(\s*)(port trunk (?:permit|allow-pass) vlan) (all|[0-9]+(?:\s+(?:to\s+)?[0-9]+)*)\s*$`)
+
+// comwareTrunkVlans: a changed list of a trunk's VLANs is put back by its
+// difference — B's extra VLANs undone, A's missing ones added — as Cisco's
+// "allowed vlan remove / add" is, not by undoing the whole list (which
+// takes every VLAN off the port for a moment, the management one too)
+// (review 2026-12-04 2nd A-7). ok false: not such a pair. A list wrapped
+// over several lines is taken as one set by comwareTrunkRows / Lines
+// before it gets here.
+func (w *cmdWriter) comwareTrunkVlans(a, b string, row int) ([]CmdLine, bool) {
+	ma, mb := cwTrunkVlans.FindStringSubmatch(a), cwTrunkVlans.FindStringSubmatch(b)
+	if ma == nil || mb == nil || !strings.EqualFold(strings.Join(strings.Fields(ma[2]), " "), strings.Join(strings.Fields(mb[2]), " ")) {
+		return nil, false
+	}
+	setA, okA := comwareVlanSet(ma[3])
+	setB, okB := comwareVlanSet(mb[3])
+	if !okA || !okB {
+		return nil, false
+	}
+	return w.comwareTrunkDiff(ma[1], ma[2], setA, setB, isVlanAll(ma[3]), row), true
+}
+
+// comwareTrunkDiff: the lines that take a trunk from B's VLANs to A's.
+// A's "all" is one line, with nothing undone first. From B's "all" to a
+// list, only the VLANs A lacks come off (several ranges, ten to a line)
+// rather than "undo … vlan all" then A's list: that one would take every
+// VLAN — the management one too — off the port for a moment, the very cut
+// the difference is there to avoid (review 2026-12-04 final).
+func (w *cmdWriter) comwareTrunkDiff(lead, key string, setA, setB map[int]bool, allA bool, row int) []CmdLine {
+	var out []CmdLine
+	if allA {
+		if len(vlanDiff(setA, setB)) > 0 {
+			out = append(out, w.line(lead+key+" all", row))
+		}
+		return out
+	}
+	for _, t := range comwareVlanTexts(setB, setA) {
+		out = append(out, w.line(lead+"undo "+key+" "+t, row))
+	}
+	for _, t := range comwareVlanTexts(setA, setB) {
+		out = append(out, w.line(lead+key+" "+t, row))
+	}
+	return out
+}
+
+// comwareTrunkRows: the rows under a Comware / VRP interface that make up
+// its trunk VLAN list (the device wraps it ten items to a line) when both
+// sides have one, taken as one set by comwareTrunkLines so a VLAN that
+// moved from one line of the wrap to another is not undone and put back.
+// Empty when a side has none, or the lines say different things (permit /
+// allow-pass both): the rows then go line by line.
+func (w *cmdWriter) comwareTrunkRows(n *cnode) map[int]bool {
+	lines := w.res.Lines
+	rows := map[int]bool{}
+	hasA, hasB := false, false
+	key := ""
+	for _, k := range n.kids {
+		if k.head {
+			continue
+		}
+		l := lines[k.row]
+		for _, side := range []struct {
+			text string
+			on   bool
+			has  *bool
+		}{{l.A, l.Kind != "+", &hasA}, {l.B, l.Kind != "-", &hasB}} {
+			if !side.on {
+				continue
+			}
+			m := cwTrunkVlans.FindStringSubmatch(side.text)
+			if m == nil {
+				continue
+			}
+			kk := strings.ToLower(strings.Join(strings.Fields(m[2]), " "))
+			if key != "" && kk != key {
+				return map[int]bool{}
+			}
+			if _, ok := comwareVlanSet(m[3]); !ok {
+				return map[int]bool{}
+			}
+			key = kk
+			rows[k.row], *side.has = true, true
+		}
+	}
+	if !hasA || !hasB {
+		return map[int]bool{}
+	}
+	return rows
+}
+
+// comwareTrunkLines turns the trunk-VLAN rows of a block into the undo /
+// permit lines that take B's set to A's, once for the whole list.
+func (w *cmdWriter) comwareTrunkLines(n *cnode, rows map[int]bool) []CmdLine {
+	if len(rows) == 0 {
+		return nil
+	}
+	lines := w.res.Lines
+	setA, setB := map[int]bool{}, map[int]bool{}
+	allA := false
+	lead, key := "", ""
+	first := -1
+	for _, k := range n.kids {
+		if !rows[k.row] {
+			continue
+		}
+		l := lines[k.row]
+		if (l.Kind != "=" || l.Moved) && first < 0 {
+			first = k.row
+		}
+		if l.Kind != "+" {
+			m := cwTrunkVlans.FindStringSubmatch(l.A)
+			if m != nil {
+				if key == "" {
+					lead, key = m[1], m[2]
+				}
+				s, _ := comwareVlanSet(m[3])
+				for v := range s {
+					setA[v] = true
+				}
+				allA = allA || isVlanAll(m[3])
+			}
+		}
+		if l.Kind != "-" {
+			if m := cwTrunkVlans.FindStringSubmatch(l.B); m != nil {
+				s, _ := comwareVlanSet(m[3])
+				for v := range s {
+					setB[v] = true
+				}
+			}
+		}
+	}
+	if first < 0 {
+		return nil
+	}
+	return w.comwareTrunkDiff(lead, key, setA, setB, allA, first)
+}
+
+func isVlanAll(s string) bool { return strings.EqualFold(strings.TrimSpace(s), "all") }
+
+// comwareVlanSet expands "10 20 to 22" (or "all": 1-4094) into its numbers.
+func comwareVlanSet(s string) (map[int]bool, bool) {
+	out := map[int]bool{}
+	if isVlanAll(s) {
+		for v := 1; v <= 4094; v++ {
+			out[v] = true
+		}
+		return out, true
+	}
+	f := strings.Fields(s)
+	for i := 0; i < len(f); i++ {
+		lo, err := strconv.Atoi(f[i])
+		if err != nil {
+			return nil, false
+		}
+		if i+2 < len(f) && strings.EqualFold(f[i+1], "to") {
+			hi, err := strconv.Atoi(f[i+2])
+			if err != nil || hi < lo || hi-lo >= 4096 {
+				return nil, false
+			}
+			for v := lo; v <= hi; v++ {
+				out[v] = true
+			}
+			i += 2
+			continue
+		}
+		out[lo] = true
+	}
+	return out, len(out) > 0
+}
+
+// comwareVlanTexts lists the numbers in x but not in y as Comware writes
+// them ("10 20 to 22"), ten items to a line as its CLI takes them
+// (vlan-id-list &<1-10>). None: nil.
+func comwareVlanTexts(x, y map[int]bool) []string {
+	d := vlanDiff(x, y)
+	if d == "" {
+		return nil
+	}
+	items := strings.Split(d, ",")
+	var out []string
+	for i := 0; i < len(items); i += 10 {
+		j := i + 10
+		if j > len(items) {
+			j = len(items)
+		}
+		out = append(out, strings.ReplaceAll(strings.Join(items[i:j], " "), "-", " to "))
+	}
+	return out
+}
+
 // ---- generic ----
+
+// genericWhy: on a device whose kind is not known every line of the list
+// is a comment ("! 手で確認（…）: line"), so neither a command set saved from
+// it nor the run tab's 今回だけ入力 types a bare, context-less line — the
+// "added in B" ones the wrong way round — to a device (review 2026-12-04
+// 2nd A-5). The copy still has the whole list.
+const genericWhy = "機種が分からないので一覧だけ"
 
 func (w *cmdWriter) generic() {
 	var added, removed, changed []CmdLine
@@ -1704,11 +1989,11 @@ func (w *cmdWriter) generic() {
 		}
 		switch l.Kind {
 		case "+":
-			added = append(added, w.line(strings.TrimSpace(l.B), i))
+			added = append(added, w.note(strings.TrimSpace(l.B), genericWhy, i))
 		case "-":
-			removed = append(removed, w.line(strings.TrimSpace(l.A), i))
+			removed = append(removed, w.note(strings.TrimSpace(l.A), genericWhy, i))
 		case "~":
-			changed = append(changed, w.line(strings.TrimSpace(l.A)+"    # ← "+strings.TrimSpace(l.B), i))
+			changed = append(changed, w.note(strings.TrimSpace(l.A)+"    # ← "+strings.TrimSpace(l.B), genericWhy, i))
 		}
 	}
 	w.warnings = append(w.warnings, "この機器の種類ではコマンドを作れません。差分の一覧だけを出します")
@@ -1724,7 +2009,6 @@ func (w *cmdWriter) generic() {
 		w.out = append(w.out, w.ctx("# [変わった行: 元の行    # ← 今の行]", -1))
 		w.out = append(w.out, changed...)
 	}
-	w.manual = len(w.out)
 }
 
 // ---- per-device versions (spec §2) ----

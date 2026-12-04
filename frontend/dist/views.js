@@ -528,15 +528,23 @@ function renderDeviceList() {
   document.getElementById("grid-open").onclick = () => openGrid(gridScopeOf(deviceView.group)).catch(e => toast(terr(e), "err"));
   wireGridBadges(root);
 
-  root.querySelectorAll("[data-edit]").forEach(b => b.onclick = () =>
-    editDevice(devById(b.dataset.edit)));
+  // A cell changed right before (its change fires as the click blurs it)
+  // is still saving: the editor and the copy wait for that save, or they
+  // opened on the old value and 保存 put it back (review 2026-12-04 A-11).
+  const inlineSettled = id => (inlineQueue.get(id) || Promise.resolve()).catch(() => {});
+  root.querySelectorAll("[data-edit]").forEach(b => b.onclick = async () => {
+    await inlineSettled(b.dataset.edit);
+    const d = devById(b.dataset.edit);
+    if (d) editDevice(d);
+  });
   wireConnectButtons(root);
   wireGUIButtons(root);
   root.querySelectorAll("[data-del]").forEach(b => b.onclick = () => delDevice(b.dataset.del));
-  root.querySelectorAll("[data-copy]").forEach(b => b.onclick = () => {
+  root.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
     // The copy opens as a new, unsaved device filled from the source (its
     // name with _copy): nothing exists until 保存, so キャンセル leaves no
     // "sw01_copy" behind in the list.
+    await inlineSettled(b.dataset.copy);
     const src = devById(b.dataset.copy);
     if (!src) return;
     const taken = new Set((INV.devices || []).filter(d => (d.group || "") === (src.group || "")).map(d => d.name));
@@ -1187,6 +1195,9 @@ function importSummaryLines(pv) {
   if ((s.credsNewHost || []).length) lines.push(t("⚠ 接続先が変わる機器が、既存の機器のパスワードを引き継ぎます。新しい接続先で正しいか確認してください: {g}", { g: s.credsNewHost.join(" ／ ") }));
   if (s.groupsCreated.length) lines.push(t("新規グループ: {g}", { g: s.groupsCreated.join(", ") }));
   if (s.missingSets.length) lines.push(t("⚠ 見つからないコマンドセット（機器は読み込まれますが割り当ては空扱い）: {g}", { g: s.missingSets.join(", ") }));
+  // Columns the file lacks whose values the existing devices keep (review
+  // 2026-12-04 A-8), named as the CSV's own headers.
+  if ((s.missingColumnsKept || []).length && s.missingColumnsKeptN) lines.push(t("⚠ {c} の列がありません。既存の機器 {n} 台はこれらの項目を今の値のままにします", { c: s.missingColumnsKept.join(", "), n: s.missingColumnsKeptN }));
   if ((s.missingColumns || []).length && s.missingColumnsReset) lines.push(t("⚠ 古い形式のファイルです（{c} の列がありません）。既存の機器 {n} 台は、これらの項目が既定（CLI を使う・GUI を使わない・自分の踏み台を通らない・https）に戻ります", { c: s.missingColumns.map(k => ({ useMyBastion: t("自分の踏み台を使う"), cli: t("CLIを使う"), gui: t("GUIを使う"), guiScheme: t("GUIの方式"), guiPort: t("GUIポート") }[k] || k)).join(t("・")), n: s.missingColumnsReset }));
   if (s.missingProfiles.length) lines.push(t("⚠ 見つからないOSタイプ（機器は読み込まれますが汎用プロファイルで動きます）: {g}", { g: s.missingProfiles.join(", ") }));
   if ((s.duplicate || []).length) lines.push(t("⚠ 同じグループに同じ機器名の行が重複しているため、2 行目以降は読み込みません: {g}", { g: s.duplicate.join(", ") }));

@@ -262,6 +262,27 @@ func RestoreBackup(path string, now time.Time) (string, error) {
 	return kept, nil
 }
 
+// Backups reports the copies of the vault RemoveBackups would delete that
+// can still hold a vault: whether the backup (<path>.bak) is there, the time
+// it was saved, and how many damaged files (<path>.broken-*) are kept.
+// Temporary files of a failed save are not counted. (review 2026-12-04 S-3)
+func Backups(path string) (bak bool, at time.Time, broken int) {
+	if st, err := os.Stat(BackupPath(path)); err == nil && !st.IsDir() {
+		bak, at = true, st.ModTime()
+	}
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return bak, at, 0
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), base+".broken-") {
+			broken++
+		}
+	}
+	return bak, at, broken
+}
+
 // RemoveBackups deletes every other copy of the vault beside it: the backup
 // (<path>.bak), the damaged files RestoreBackup set aside
 // (<path>.broken-<time>, still readable with the password of their day) and

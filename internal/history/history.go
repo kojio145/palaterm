@@ -218,6 +218,24 @@ func Write(dir string, s Summary) error {
 	return err2
 }
 
+// VersionRunOf says whether run r may hold versions of the device of group
+// (group "" = the ungrouped devices), for 機器ごとの版. A run of the group is
+// its; a run of another group is not. A run with no group — a run of the
+// ungrouped devices, one from before runs recorded their group, a folder
+// dropped in by hand — stayed in every group's list; but when an ungrouped
+// device of the same name exists (twin), PalaTerm's own runs with no group
+// are that device's, not this one's (review 2026-12-04 2nd B). A dropped
+// folder (External) cannot be told apart and stays.
+func VersionRunOf(r Run, group string, twin bool) bool {
+	switch {
+	case r.Group == group:
+		return true
+	case r.Group != "":
+		return false
+	}
+	return r.External || !twin
+}
+
 // List returns the runs under root (an absolute log folder), newest first.
 // A run is any sub-folder named log_<yyyymmdd_hhmmss>[_<stage>].
 //

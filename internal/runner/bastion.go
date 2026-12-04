@@ -543,7 +543,10 @@ func answerPassphrase(ctx context.Context, exp *expecter, host, passphrase strin
 		if line := jumpFailLine(exp.Pending()); line != "" {
 			return failedJump(host, line)
 		}
-		if exp.Seen(reShellDone) || exp.Seen(reCredPrompt) {
+		// A shell prompt counts once the far end has left it standing
+		// (atShell): a MOTD line ending in "%" or "#" is not one (review
+		// 2026-12-04 A-2).
+		if atShell(exp) || exp.Seen(reCredPrompt) {
 			return nil
 		}
 		if exp.Closed() {
@@ -708,13 +711,62 @@ func expectHop(ctx context.Context, exp *expecter, pattern, skip string, from la
 	}
 }
 
+// expectHopShell is expectHop waiting for the hop's shell prompt: a prompt
+// character ending the output and the far end silent on it since (atShell),
+// as waitShell has the first SSH hop wait. The first prompt character to
+// end a read stopped inside a MOTD ("Memory usage: 23%"), and that fragment,
+// taken for the hop's prompt, disarmed the back-at-the-hop checks of the
+// next jump (review 2026-12-04 A-2). On success the output is consumed up
+// to the prompt, as Expect would. While the tail is a prompt character the
+// jump-failure checks wait, as the plain Expect matching there let them:
+// a prompt line identical to the previous hop's is landing.check's to say.
+func expectHopShell(ctx context.Context, exp *expecter, skip string, from landing, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if atShell(exp) {
+			_ = exp.Expect(ctx, reShellDone, 0)
+			return nil
+		}
+		tail := exp.Seen(reShellTail)
+		if exp.Closed() {
+			if tail {
+				_ = exp.Expect(ctx, reShellDone, 0)
+				return nil
+			}
+			return ErrClosed
+		}
+		if !tail && from.target != "" {
+			if ferr := jumpFailure(exp.Pending(), from.target, from.prompt); ferr != nil {
+				return ferr
+			}
+		}
+		if skip != "" && exp.Seen(skip) {
+			return ErrExpectTimeout
+		}
+		if time.Until(deadline) <= 0 {
+			// Out of time on a prompt character that never fell silent:
+			// taken, as before, rather than failing a login that worked.
+			if exp.Seen(reShellTail) {
+				_ = exp.Expect(ctx, reShellDone, 0)
+				return nil
+			}
+			return ErrExpectTimeout
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // settleHop waits for the shell prompt of a hop entered with a key (see
 // jumpToKey's keyed): no login prompt is due. One showing all the same is
 // the key refused and the hop's ssh falling back to a password — the line
 // is at that prompt, which the error says (the plain timeout had the
 // terminal window call it the previous hop's shell, review 2026-10-24).
 func settleHop(ctx context.Context, exp *expecter, b model.Bastion, from landing, timeout time.Duration) error {
-	err := expectHop(ctx, exp, reShellDone, reCredPrompt, from, timeout)
+	err := expectHopShell(ctx, exp, reCredPrompt, from, timeout)
 	switch {
 	case err == nil:
 		return nil
@@ -771,7 +823,7 @@ func loginHopFrom(ctx context.Context, exp *expecter, b model.Bastion, from land
 	// asks for the password again ("Permission denied, please try again."),
 	// a Telnet hop shows its login prompt again — and says so as soon as it
 	// shows, not after the timeout with no word about the password.
-	err = expectHop(ctx, exp, reShellDone, reCredPrompt, from, timeout)
+	err = expectHopShell(ctx, exp, reCredPrompt, from, timeout)
 	switch {
 	case err == nil:
 		return nil

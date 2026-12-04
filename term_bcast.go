@@ -78,11 +78,15 @@ type bcastEvent struct {
 
 // bcastReport tells the main window (and the page) this window's state when
 // it changed: 同時入力 on/off, and whether its session takes keys (connected,
-// unlocked). Called wherever one of those changes: startup, attach and its
-// close, Lock, Unlock and SetBroadcast. Not with t.mu held.
+// unlocked, not back at the jump host's shell). Called wherever one of
+// those changes: startup, attach and its close, Lock, Unlock, SetBroadcast
+// and atJump. Not with t.mu held.
 func (t *Term) bcastReport() {
 	t.mu.Lock()
-	t.bc.ready = t.send != nil && !t.locked
+	// Not while the output is back on the jump host's shell or the login
+	// prompt (atJump): keys meant for the device would land there (review
+	// 2026-12-04 A-1).
+	t.bc.ready = t.send != nil && !t.locked && !t.atJump
 	st := "0"
 	if t.bc.join {
 		st = "1"
@@ -132,7 +136,9 @@ func (t *Term) BroadcastState() bcastEvent {
 // when 同時入力 is on.
 func (t *Term) bcastOut(s string) {
 	t.mu.Lock()
-	on := t.bc.join
+	// Typed on the jump host's shell (or a login prompt) here: not for the
+	// devices in the other windows (review 2026-12-04 A-1).
+	on := t.bc.join && !t.atJump
 	t.mu.Unlock()
 	if !on {
 		return
@@ -171,7 +177,7 @@ func (t *Term) bcastSend(s string) {
 	t.sendMu.Lock()
 	defer t.sendMu.Unlock()
 	t.mu.Lock()
-	send, ok, ctx := t.send, t.bc.join && !t.locked, t.ctx
+	send, ok, ctx := t.send, t.bc.join && !t.locked && !t.atJump, t.ctx // atJump: review 2026-12-04 A-1
 	t.mu.Unlock()
 	if ok && send != nil {
 		_ = send(s)

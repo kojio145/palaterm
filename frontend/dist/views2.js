@@ -750,9 +750,14 @@ let cancelling = false;
 // Devices the last run left unfinished: real failures plus the ones 中止 cut
 // off or never started. Both can be re-run with one button. A row's ⚡ that
 // failed is in too (fix the login, ⚡ it, then ↻ the lot — user decision
-// 2026-11-07: as it always was).
+// 2026-11-07: as it always was). So is a row of the batch that failed (or
+// was cut off) and then passed its ⚡ (realPending): its commands never ran
+// (review 2026-12-04 2nd A-3).
 function unfinishedNames() {
-  return Object.keys(runState).filter(n => ["error", "canceled"].includes((runState[n] || {}).phase));
+  return Object.keys(runState).filter(n => {
+    const s = runState[n] || {};
+    return ["error", "canceled"].includes(s.phase) || (s.realPending && s.phase === "done");
+  });
 }
 // The backend's copy of the last batch (what an unlock puts back on the
 // table) goes with the results it kept. Older builds have no such call.
@@ -974,7 +979,9 @@ function renderRun() {
   const failedCount = vals.filter(s => s.phase === "error").length;
   // ↻ counts the rows it would re-run (unfinishedNames).
   const unfinished = unfinishedNames().map(n => runState[n]);
-  const retryFailed = unfinished.filter(s => s.phase === "error").length;
+  // A row whose ⚡ passed but whose batch commands never ran counts with
+  // the failures (realPending).
+  const retryFailed = unfinished.filter(s => s.phase === "error" || s.phase === "done").length;
   const retryCanceled = unfinished.filter(s => s.phase === "canceled").length;
   const retryLabel = retryFailed && retryCanceled ? t("↻ 失敗・中止のみ再実行（{n}台）", { n: retryFailed + retryCanceled })
     : retryCanceled ? t("↻ 中止分のみ再実行（{n}台）", { n: retryCanceled })
@@ -1097,15 +1104,18 @@ function renderRun() {
     const dev = devById(b.dataset.hk);
     if (!dev) return;
     const n = dev.name;
+    // A row a ⚡ left is checked again, not run for real (review
+    // 2026-12-04 S-1): the button says which.
+    const p = rerunPlan([n]);
     const ok = await uiConfirm({
       title: t("ホストキーが前回と異なります"),
       message: t("機器「<b>{n}</b>」のホストキーが前回接続時と変わっています。<br><b>機器を交換した／OSを再インストールした</b>場合だけ許可してください。心当たりがなければ、なりすましの可能性があるため許可せずネットワーク管理者に確認してください。", { n: esc(n) }),
-      okLabel: t("機器を交換したので許可して再実行"),
+      okLabel: p.check.length || (p.batch.length && lastRunDry) ? t("機器を交換したので許可して接続確認") : t("機器を交換したので許可して再実行"),
       danger: true,
     });
     if (!ok) return;
-    if ((await confirmRerun([n])) === false) return;
-    try { await App().ClearHostKeys(dev.id); doRun([n], lastRunDry, true); }
+    if (p.batch.length && (await confirmRerun(p.batch)) === false) return;
+    try { await App().ClearHostKeys(dev.id); rerunOneAfterKey(n); }
     catch (e) { toast(terr(e), "err"); }
   });
   // A jump host's key changed: its pin is shared by every device behind it,
@@ -1116,8 +1126,11 @@ function renderRun() {
     if (!dev) return;
     const st = runState[dev.name] || {};
     if (!(await forgetHopKeys(dev, st.message || ""))) return;
-    if ((await confirmRerun([dev.name])) === false) return;
-    doRun([dev.name], lastRunDry, true);
+    // A ⚡ row is checked again, a batch row repeats the batch (review
+    // 2026-12-04 S-1).
+    const p = rerunPlan([dev.name]);
+    if (p.batch.length && (await confirmRerun(p.batch)) === false) return;
+    rerunOneAfterKey(dev.name);
   });
   // ⚡ on a row: a dry run of this one device, the checkboxes untouched (a
   // test of one device used to mean 全解除 → tick one → ⚡ → forget to
@@ -1129,7 +1142,7 @@ function renderRun() {
     toast(t("「{n}」1 台だけ接続確認を始めました", { n: dev.name }), "ok");
     // Built from the toolbar as shown (not partial: lastRunReq may be
     // another group's); keepRows leaves the other rows' results in place.
-    await doRun([dev.name], true, false, true);
+    await doRun([dev.name], true, false, true, null, true);
     // A later ↻ belongs to the batch before this check, not to the check.
     lastRunDry = keepDry; lastRunReq = keepReq;
   });
@@ -1279,6 +1292,10 @@ async function runSwitchGroup(sel, render = true) {
   for (const k in runState) delete runState[k];
   lastRunDir = ""; // the 📂 folder was the previous group's run
   lastRunAfter = null; // and so was the 作業後 run of ⇄ 作業前と比較
+  // And the batch ↻ repeats: a ⚡ failing here then sent the previous
+  // group's commands to this group's devices of the same name (review
+  // 2026-12-04 S-2). The selector is off while a batch runs.
+  if (!running) { lastRunReq = null; lastRunDry = false; }
   runFilter.exact = ""; // the one-device view named a device of the previous group
   discardLastRun(); // an unlock would put the previous group's results back
   // Each device keeps its own チェック state — switching groups no longer
@@ -1299,14 +1316,27 @@ async function runSwitchGroup(sel, render = true) {
 // Many groups make the select long; this dialog filters them by group name,
 // device name, IP or 拠点 (width-blind, like the list filters) and lists the
 // groups used last first. The select stays as it was beside it.
+// Kept in memory only (review 2026-12-04 B): a group name is a customer or
+// site name, and no group name goes into Web storage (WebView2 writes it to
+// disk unencrypted — see saveUIState in app.js). The app's memory keeps it
+// across a lock or a language switch (run_recent.go); it starts empty after
+// a restart. The copy older builds kept in localStorage is removed.
 const RUN_RECENT_KEY = "palaterm_run_recent_groups";
-function runRecent() {
-  try { const a = JSON.parse(localStorage.getItem(RUN_RECENT_KEY) || "[]"); return Array.isArray(a) ? a.filter(x => typeof x === "string") : []; }
-  catch (e) { return []; }
-}
+try { localStorage.removeItem(RUN_RECENT_KEY); } catch (e) { /* nothing to remove */ }
+let runRecentMem = [];
+function runRecent() { return runRecentMem.slice(); }
 function runRecentAdd(sel) {
   if (!sel) return;
-  try { localStorage.setItem(RUN_RECENT_KEY, JSON.stringify([sel, ...runRecent().filter(x => x !== sel)].slice(0, 5))); } catch (e) { /* per-PC convenience only */ }
+  runRecentMem = [sel, ...runRecentMem.filter(x => x !== sel)].slice(0, 5);
+  // The app keeps it across the reloads of a lock / language switch
+  // (run_recent.go); an older backend without it keeps the page's copy only.
+  if (typeof App().SetRunRecent === "function") App().SetRunRecent(runRecentMem).catch(() => {});
+}
+// Read back after an unlock (or a language switch) from the app's memory.
+async function runRecentLoad() {
+  if (typeof App().GetRunRecent !== "function") return;
+  const a = await App().GetRunRecent().catch(() => null);
+  if (Array.isArray(a)) runRecentMem = a.filter(x => typeof x === "string").slice(0, 5);
 }
 // Rows for query q: each group with its device count and, when the group
 // itself did not match, the devices that did.
@@ -1486,8 +1516,10 @@ function showRunMessage(name) {
   if (hk) hk.onclick = async () => {
     closeModal();
     if (!(await forgetHopKeys(dev, st.message || ""))) return;
-    if ((await confirmRerun([dev.name])) === false) return;
-    doRun([dev.name], lastRunDry, true);
+    // As the row's own button (review 2026-12-04 S-1).
+    const p = rerunPlan([dev.name]);
+    if (p.batch.length && (await confirmRerun(p.batch)) === false) return;
+    rerunOneAfterKey(dev.name);
   };
 }
 // What the device showed during a failed 接続確認のみ (no log is written
@@ -1604,6 +1636,9 @@ function stageBanner(st) {
 function stageRunLabel(st) { return st ? t("▶ {s}として実行", { s: stageLabel(st) }) : t("▶ 実行"); }
 
 async function startRun(dryRun) {
+  // The previous run's 変数 check is not this run's (review 2026-12-04 B):
+  // its command counts and texts were read for a run without one.
+  runFillPreview = null;
   // Only the checked devices of the selected group run (RunSelected), so
   // checkbox states in other groups are never touched.
   const targets = runTargetDevices().map(d => d.name);
@@ -1619,17 +1654,21 @@ async function startRun(dryRun) {
   // stay, as they do for ↻ — the run itself uses the toolbar as it is.
   const keepRows = runFilterActive() && Object.keys(runState).length > 0
     && targets.every(n => ["error", "canceled"].includes((runState[n] || {}).phase));
+  // The request as the toolbar is now — the one asked about is the one
+  // that runs, whatever the toolbar shows once the question is answered
+  // (review 2026-12-04 B).
+  const asked = runRequest(targets, !!dryRun);
   if (dryRun) {
     // Nothing is sent and nothing is written: no question unless the run
     // is narrowed (a filter) or routed differently (踏み台を使わない).
-    if (!runFilterActive() && !runDirect) { doRun(targets, true, false, keepRows); return; }
+    if (!runFilterActive() && !runDirect) { doRun(targets, true, false, keepRows, asked); return; }
     const ok = await uiConfirm({
       title: t("接続確認のみ"),
-      message: t("{s}<b>{n} 台</b>に接続してログインまで確認します。<br>コマンドは送らず、ログも残しません。よろしいですか？", { s: scope, n: targets.length }) + directNote(runDirect, targets),
+      message: t("{s}<b>{n} 台</b>に接続してログインまで確認します。<br>コマンドは送らず、ログも残しません。よろしいですか？", { s: scope, n: targets.length }) + directNote(asked.direct, targets),
       okLabel: t("⚡ 接続確認"),
     });
     if (!ok) return;
-    doRun(targets, true, false, keepRows);
+    doRun(targets, true, false, keepRows, asked);
     return;
   }
   // 変数 (fillrule.js): each device's commands with its values in are
@@ -1639,15 +1678,15 @@ async function startRun(dryRun) {
     const names = await runFillCheck(targets, scope, (req, ok) => {
       const noSet1 = ok.filter(n => reqCommandCount(req, runDev(n)) === 0);
       return (noSet1.length ? `<br><span style="font-size:12px;color:var(--warn)">${esc(t("⚠ 実行するコマンドが無い機器 {n} 台はログインのみで終わります（セット未割り当て・削除済み・空のセット。ログはログイン画面だけ）: {list}", { n: noSet1.length, list: noSet1.slice(0, 10).join(", ") + (noSet1.length > 10 ? " …" : "") }))}</span>` : "")
-        + secretCommandNote(req, ok) + directNote(runDirect, ok);
-    });
-    if (names) doRun(names, false, false, keepRows);
+        + secretCommandNote(req, ok) + directNote(req.direct, ok);
+    }, asked);
+    if (names) doRun(names, false, false, keepRows, asked);
     return;
   }
   // Devices that would run no commands at all (no set assigned, none chosen
   // for this run) only log in and show 完了 — said before the run, not
   // discovered in an empty log afterwards.
-  const req0 = runRequest(targets, false);
+  const req0 = asked;
   const noSet = targets.filter(n => reqCommandCount(req0, runDev(n)) === 0);
   // A set that types a password into a command line ({password} /
   // {enable}) sends it wherever that line points: named here, with the
@@ -1657,22 +1696,23 @@ async function startRun(dryRun) {
   // set, a deleted set, an empty one), a password in a command line, the
   // route (踏み台を使わない / 自分の踏み台 not registered).
   const noSetNote = noSet.length ? `<br><span style="font-size:12px;color:var(--warn)">${esc(t("⚠ 実行するコマンドが無い機器 {n} 台はログインのみで終わります（セット未割り当て・削除済み・空のセット。ログはログイン画面だけ）: {list}", { n: noSet.length, list: noSet.slice(0, 10).join(", ") + (noSet.length > 10 ? " …" : "") }))}</span>` : "";
-  const extraNote = noSetNote + secretNote + directNote(runDirect, targets);
+  const extraNote = noSetNote + secretNote + directNote(asked.direct, targets);
   // A command set that changes the device (conf t / write / reload …) gets
   // its own warning with an explicit acknowledgement before anything runs.
-  const warnings = await App().CheckDangerousCommands(runRequest(targets, false)).catch(() => []);
+  const adHocSel = runSetSel === RUN_ADHOC, setSel = runSetSel;
+  const warnings = await App().CheckDangerousCommands(asked).catch(() => []);
   if (warnings && warnings.length) {
-    if (!(await dangerConfirm(warnings, targets.length, scope, runStage, extraNote))) return;
+    if (!(await dangerConfirm(warnings, targets.length, scope, asked.stage, extraNote))) return;
   } else {
-    const stage = (runSetSel ? `<br><span style="font-size:12px;color:var(--accent)">${esc(t("コマンド（今回のみ）: {s}", { s: runSetSel === RUN_ADHOC ? runAdHocCommands().map(c => c.text).join(" / ") : runSetSel }))}</span>` : "");
+    const stage = (setSel ? `<br><span style="font-size:12px;color:var(--accent)">${esc(t("コマンド（今回のみ）: {s}", { s: adHocSel ? asked.adHoc.map(c => c.text).join(" / ") : setSel }))}</span>` : "");
     const ok = await uiConfirm({
       title: t("一括実行"),
-      message: stageBanner(runStage) + t("{s}<b>{n} 台</b>に一括実行します。よろしいですか？", { s: scope, n: targets.length }) + stage + extraNote,
-      okLabel: stageRunLabel(runStage),
+      message: stageBanner(asked.stage) + t("{s}<b>{n} 台</b>に一括実行します。よろしいですか？", { s: scope, n: targets.length }) + stage + extraNote,
+      okLabel: stageRunLabel(asked.stage),
     });
     if (!ok) return;
   }
-  doRun(targets, false, false, keepRows);
+  doRun(targets, false, false, keepRows, asked);
 }
 
 // The lines of the targets' command sets (or the typed commands) that
@@ -1775,7 +1815,9 @@ function reqCommandCount(req, d) {
 // names: the devices re-run, for the own-jump-host warning (it counted
 // none without them, review 2026-11-23).
 function rerunDetail(names) {
-  const r = lastRunReq || {};
+  // Only said of a re-run of this group's batch (rerunPlan): the request
+  // it repeats is the one shown (review 2026-12-04 S-2).
+  const r = lastRunReqHere() || {};
   if (lastRunDry) return `<br><span class="muted" style="font-size:12px">${esc(t("前回と同じく接続確認のみです（コマンドは送りません）"))}</span>` + directNote(r.direct, names);
   const cmds = r.adHoc && r.adHoc.length ? t("今回だけ入力: {s}", { s: r.adHoc.map(c => c.text).join(" / ") })
     : r.commandSet ? t("{s}（今回のみ）", { s: r.commandSet }) : t("機器ごとの設定どおり");
@@ -1783,21 +1825,90 @@ function rerunDetail(names) {
   return `<br><span class="muted" style="font-size:12px">${esc(t("前回と同じ内容で実行します — コマンド: {c}", { c: cmds }))}${r.stage ? esc(" ／ " + t("作業タイミング: {s}", { s: stageLabel(r.stage) })) : ""}</span>` + dirNote + directNote(r.direct, names);
 }
 
-// A re-run passes the same change warning a first run does.
-async function confirmRerun(names) {
-  const req = { ...(lastRunReq || runRequest(names, lastRunDry)), names };
-  if (lastRunDry) return null; // 接続確認のみ: nothing is sent
+// A re-run passes the same change warning a first run does. Only for the
+// batch rows of rerunPlan (a re-run of this group's batch); extra: more
+// notes for the warning (the ⚡ rows left out, the rows a filter hides).
+async function confirmRerun(names, extra = "") {
+  const base = lastRunReqHere();
+  if (lastRunDry || !base) return null; // 接続確認のみ (or no batch here): nothing is sent
+  const req = { ...base, names };
   const warnings = await App().CheckDangerousCommands(req).catch(() => []);
   if (warnings && warnings.length) {
     const scope = runGroupSel ? t("グループ「<b>{g}</b>」の ", { g: esc(runGroupLabel()) }) : "";
     // What the re-run sends (the batch's set, stage, folder, route), as the
     // plain question says it.
-    return dangerConfirm(warnings, names.length, scope, req.stage, rerunDetail(names));
+    return dangerConfirm(warnings, names.length, scope, req.stage, rerunDetail(names) + extra);
   }
   return null; // nothing to warn about: the caller asks its own question
 }
 
-async function doRun(names, dryRun, partial, keepRows) {
+// The batch a re-run repeats (lastRunReq), only while it is this group's
+// run: a group switch, or a ⚡ in a group with no batch, never sends one
+// group's batch to another group's devices of the same name (review
+// 2026-12-04 S-2). null: no batch to repeat here.
+function lastRunReqHere() {
+  const r = lastRunReq;
+  if (!r || !runGroupSel) return null;
+  if ((r.group || "") !== runGroupName() || !!r.ungrouped !== (runGroupSel === RUN_UNGROUPED)) return null;
+  return r;
+}
+// How a re-run of rows goes (review 2026-12-04 S-1): a row a row's ⚡ left
+// (its dry mark, while the batch itself was not a check) is checked again
+// as that ⚡ did — never run for real; the other rows repeat the batch.
+// check: rows to check again; batch: rows to re-run with the batch's
+// request (lastRunDry: a check batch re-runs as a check, as before);
+// none: batch rows with no batch of this group to repeat (not run).
+function rerunPlan(names) {
+  const req = lastRunReqHere();
+  if (lastRunDry) return req ? { check: [], batch: names, none: [] } : { check: names, batch: [], none: [] };
+  // A row of this group's batch that a ⚡ checked afterwards (realPending)
+  // still owes the batch's commands: it re-runs with the batch while that
+  // batch is this group's; without one it is checked, never run for real
+  // (review 2026-12-04 2nd A-3).
+  const isCheck = n => { const s = runState[n] || {}; return !!s.dry && !(s.realPending && req); };
+  const check = names.filter(isCheck);
+  const rest = names.filter(n => !isCheck(n));
+  return req ? { check, batch: rest, none: [] } : { check, batch: [], none: rest };
+}
+// A check of rows, run as the row's ⚡ runs it: from the toolbar as shown,
+// the other rows' results kept, and the batch a later ↻ repeats put back
+// once it has started.
+async function rerunAsCheck(names) {
+  const keepDry = lastRunDry, keepReq = lastRunReq;
+  await doRun(names, true, false, true, null, true);
+  lastRunDry = keepDry; lastRunReq = keepReq;
+}
+// The rows a re-run takes that the run tab's filter hides (↻ takes every
+// unfinished row, shown or not): said in its confirmation (review
+// 2026-12-04 B).
+function rerunHiddenNote(names) {
+  if (!runFilterActive()) return "";
+  const shown = new Set(runVisible(runGroupDevices()).map(d => d.name));
+  const n = names.filter(x => !shown.has(x)).length;
+  return n ? `<br><span style="font-size:12px;color:var(--warn)">${esc(t("絞り込みで隠れている {n} 台も含みます", { n }))}</span>` : "";
+}
+// A key's 許可して再実行 (the device's own, or its jump host's) after the
+// key is dealt with: as rerunPlan says for this one row.
+function rerunOneAfterKey(name) {
+  const p = rerunPlan([name]);
+  if (p.check.length) return rerunAsCheck(p.check);
+  if (p.batch.length) return doRun(p.batch, lastRunDry, true);
+  toast(t("「{n}」を再実行する前回の一括実行がありません。▶ か ⚡ から実行してください", { n: name }), "warn");
+}
+
+// fixedReq: the request startRun built and asked about (review 2026-12-04
+// B): a toolbar changed between ▶ and its confirmation is not what runs.
+// rowCheck: a row's ⚡ (or a re-check of ⚡ rows, rerunAsCheck): the batch
+// before it stays the one ↻ repeats.
+async function doRun(names, dryRun, partial, keepRows, fixedReq, rowCheck) {
+  // A partial re-run repeats this group's batch only; with none to repeat
+  // nothing is sent for real (review 2026-12-04 S-2) — a check goes on,
+  // built from the toolbar as a row's ⚡ is.
+  const base = partial ? lastRunReqHere() : null;
+  if (partial && !base && !dryRun) {
+    toast(t("再実行する前回の一括実行がありません。▶ から実行してください"), "warn");
+    return;
+  }
   // A start the backend refuses (RunWith throws) puts the table back as it
   // was — the previous results and ↻ included.
   const keep = { rows: { ...runState }, req: lastRunReq, dry: lastRunDry, targets: runTargets, totals: runTotals, start: runStartMs };
@@ -1807,7 +1918,8 @@ async function doRun(names, dryRun, partial, keepRows) {
   // full run aimed at the failed rows (the 状態 filter, then ▶).
   if (!partial && !keepRows) for (const k in runState) delete runState[k];
   const targets = names;
-  const req = partial && lastRunReq ? { ...lastRunReq, names: targets, dryRun: !!dryRun } : runRequest(targets, dryRun);
+  const req = base ? { ...base, names: targets, dryRun: !!dryRun }
+    : fixedReq ? { ...fixedReq, names: targets, dryRun: !!dryRun } : runRequest(targets, dryRun);
   // A re-run of the batch's unfinished devices (↻, a row's 再実行) writes
   // its logs into the batch's own folder (RunRequest.retryDir), so one
   // night's logs are not split over two folders. lastRunDir is that
@@ -1815,6 +1927,22 @@ async function doRun(names, dryRun, partial, keepRows) {
   // The backend falls back to a new folder (run:done retryFallback) when
   // it cannot append there.
   if (partial && lastRunDir && !dryRun) req.retryDir = lastRunDir; else delete req.retryDir;
+  // A row's ⚡ and a ↻ go over the last batch in the copy the backend keeps
+  // for an unlock or a language switch (RunRequest.merge): that copy used to
+  // be these rows alone, and the batch's table and ↻ were gone after it
+  // (review 2026-12-04 2nd B).
+  if (partial || rowCheck) req.merge = true; else delete req.merge;
+  // The real batch of this group a row's ⚡ checks a failed row of (read
+  // before lastRunReq is set to the check's request below).
+  const realBase = rowCheck && !lastRunDry ? lastRunReqHere() : null;
+  // A new batch: rows of an earlier one owe it nothing any more.
+  // A row left out of it keeps its ⚡ result, but no longer says ↻ runs its
+  // commands (↻ is about the new batch now; review 2026-12-04 3rd B).
+  if (!partial && !rowCheck) for (const k in runState) if (runState[k] && runState[k].realPending) {
+    const s = runState[k];
+    const message = s.message === t("接続・ログイン OK・コマンドはまだ実行していません（↻ で実行）") ? t("接続・ログイン OK（コマンドは送っていません）") : s.message;
+    runState[k] = { ...s, realPending: false, message };
+  }
   if (!partial) lastRunReq = req;
   lastRunDry = !!dryRun;
   targets.forEach(n => {
@@ -1824,6 +1952,10 @@ async function doRun(names, dryRun, partial, keepRows) {
     const prev = runState[n] || {};
     const row = { phase: "queued", dry: !!dryRun };
     if (dryRun && prev.logPath) row.keptLog = prev.logPath;
+    // realPending: a row of the real batch that failed or was cut off, now
+    // checked by ⚡ — ↻ still runs the batch's commands on it, pass or fail
+    // (review 2026-12-04 2nd A-3). A real re-run of it starts clean.
+    if (realBase && (prev.realPending || (!prev.dry && ["error", "canceled"].includes(prev.phase)))) row.realPending = true;
     runState[n] = row;
   });
   cancelling = false;
@@ -1987,18 +2119,55 @@ function wireCutWorkTip(btn) {
 
 // Re-run the devices the last batch left unfinished: failures, plus the
 // ones 中止 interrupted or never started.
+// Rows a row's ⚡ left are checked again, not run for real; with batch rows
+// too, the batch rows go first and the ⚡ rows wait for the next ↻ (one
+// batch runs at a time) — the confirmation says so (review 2026-12-04 S-1).
 async function retryUnfinished() {
-  const names = unfinishedNames();
-  if (!names.length) return;
-  const danger = await confirmRerun(names);
-  if (danger === false) return;
-  const ok = danger === true || await uiConfirm({
-    title: t("失敗・中止のみ再実行"),
-    message: t("失敗・中止した <b>{n} 台</b>のみ再実行します（完了済みはそのまま）。よろしいですか？", { n: names.length }) + rerunDetail(names),
-    okLabel: t("↻ 再実行"),
-  });
-  if (!ok) return;
-  doRun(names, lastRunDry, true);
+  const all = unfinishedNames();
+  if (!all.length) return;
+  // Rows whose device is no longer in this group by that name (renamed,
+  // moved to another group, deleted, made GUI only): the backend runs none
+  // of them, and a ↻ of only those ended as 0 台 「完了」 with the rows
+  // left 順番待ち (review 2026-12-04 2nd B). Said, and left out.
+  const have = new Set(runGroupDevices().map(d => d.name));
+  const names = all.filter(n => have.has(n));
+  const gone = all.length - names.length;
+  if (!names.length) {
+    toast(t("再実行する {n} 台が、このグループに見つかりません（名前の変更・別グループへの移動・削除など）。▶ から実行してください", { n: gone }), "warn");
+    return;
+  }
+  const goneNote = gone ? `<br><span style="font-size:12px;color:var(--warn)">${esc(t("このグループに見つからない {n} 台（名前の変更・別グループへの移動・削除など）は含みません", { n: gone }))}</span>` : "";
+  const p = rerunPlan(names);
+  if (p.batch.length) {
+    const left = p.check.length ? `<br><span style="font-size:12px;color:var(--warn)">${esc(t("⚡ の接続確認で失敗した {n} 台は含みません（終わってからもう一度 ↻ を押すと接続確認としてやり直します）", { n: p.check.length }))}</span>` : "";
+    // Rows whose ⚡ passed: the batch's commands go to them now.
+    const passed = p.batch.filter(n => (runState[n] || {}).phase === "done").length;
+    const passedNote = passed ? `<br><span style="font-size:12px">${esc(t("⚡ で接続 OK になった {n} 台にも、前回のコマンドを実行します", { n: passed }))}</span>` : "";
+    const extra = rerunHiddenNote(p.batch) + passedNote + left + goneNote;
+    const danger = await confirmRerun(p.batch, extra);
+    if (danger === false) return;
+    const ok = danger === true || await uiConfirm({
+      title: t("失敗・中止のみ再実行"),
+      message: t("失敗・中止した <b>{n} 台</b>のみ再実行します（完了済みはそのまま）。よろしいですか？", { n: p.batch.length }) + rerunDetail(p.batch) + extra,
+      okLabel: t("↻ 再実行"),
+    });
+    if (!ok) return;
+    doRun(p.batch, lastRunDry, true);
+    return;
+  }
+  if (p.check.length) {
+    const ok = await uiConfirm({
+      title: t("失敗・中止のみ再実行"),
+      message: t("失敗・中止した <b>{n} 台</b>の接続確認をやり直します（コマンドは送らず、ログも残しません）。よろしいですか？", { n: p.check.length })
+        + directNote(runDirect, p.check) + rerunHiddenNote(p.check) + goneNote,
+      okLabel: t("⚡ 接続確認"),
+    });
+    if (!ok) return;
+    rerunAsCheck(p.check);
+    if (p.none.length) toast(t("再実行する前回の一括実行がありません。▶ から実行してください"), "warn");
+    return;
+  }
+  toast(t("再実行する前回の一括実行がありません。▶ から実行してください"), "warn");
 }
 
 function updateRunRow(name) {
@@ -2104,7 +2273,7 @@ function wireEvents() {
       // when nothing was read).
       logPath: ["done", "error", "canceled"].includes(ev.phase) ? (ev.logPath || prev.keptLog || "") : (ev.logPath || prev.logPath),
       // A check's row, and the log it had before the check (doRun).
-      dry: prev.dry, keptLog: prev.keptLog,
+      dry: prev.dry, keptLog: prev.keptLog, realPending: prev.realPending,
       // 中止 pressed on this row, until the device's last event.
       stopping: !["done", "error", "canceled"].includes(ev.phase) && !!prev.stopping };
     // Hundreds of devices send events in bursts: one re-render per frame.
@@ -2142,19 +2311,26 @@ function applyRunDone(payload) {
   // to a new one: said, since 📂 now opens that folder, not the batch's.
   if (payload && payload.retryFallback && runDir) setTimeout(() => toast(t("前回のフォルダに追記できなかったため、再実行のログは新しいフォルダに保存しました: {d}", { d: runDir }), "warn", { ms: 8000 }), 800);
   const wasDry = !!(payload && payload.dryRun);
+  // Results kept across a lock after a row's ⚡ or a ↻ (RunDone.marks, only
+  // in what GetRunStatus kept): the rows a ⚡ left, as doRun marked them.
+  const marks = (payload && payload.marks) || {};
   (results || []).forEach(r => {
     const prev = runState[r.device] || {};
+    const mk = marks[r.device] || {};
+    const rowDry = wasDry || !!mk.dry;
+    const pending = prev.realPending || !!mk.realPending;
     runState[r.device] = {
       phase: r.success ? "done" : (r.canceled ? "canceled" : "error"),
-      message: r.success ? (r.logPath || (wasDry ? t("接続・ログイン OK（コマンドは送っていません）") : "")) : r.error,
+      message: r.success ? (r.logPath || (rowDry ? (pending ? t("接続・ログイン OK・コマンドはまだ実行していません（↻ で実行）") : t("接続・ログイン OK（コマンドは送っていません）")) : "")) : r.error,
       // A check writes no log: the row's log from before it stays (doRun).
-      logPath: r.logPath || prev.keptLog || "",
+      logPath: r.logPath || prev.keptLog || mk.keptLog || "",
       output: r.output || "",
       done: r.success ? prev.total : prev.done,
       total: prev.total,
       startedAt: prev.startedAt, connectAt: prev.connectAt, finishedAt: prev.finishedAt || Date.now(),
       warnings: r.warnings || [],
-      dry: prev.dry != null ? prev.dry : wasDry,
+      dry: prev.dry != null ? prev.dry : rowDry,
+      realPending: pending,
     };
   });
   // The batch stopped on an internal error (logged in data\error.log):
@@ -2182,7 +2358,8 @@ function applyRunDone(payload) {
       lastRunAfter = { dir: runDir, group: (lastRunReq && lastRunReq.group) || "" };
       if (active && active.id === "tab-run") renderRun();
     }
-    toast(t("ロック前の一括実行の結果を表に戻しました"), "ok");
+    // quiet: the batch under a ⚡ / ↻ still going (restoreRunFromBackend).
+    if (!payload.quiet) toast(t("ロック前の一括実行の結果を表に戻しました"), "ok");
     return;
   }
   if (internalErr) {
@@ -2842,6 +3019,13 @@ function editProfile(prof, tpl) {
 // nothing was read.
 async function importOneFile(read, what) {
   let res = await read();
+  // A command set file with lines whose last numbers may be pauses or part
+  // of the command: asked line by line first (2nd final review 2026-12-04
+  // A-2). Only such a file asks; any other imports as it always did.
+  if (res && res.ambiguous && res.ambiguous.length) {
+    const pause = await askAmbiguousLines(res.name, res.ambiguous);
+    res = pause ? await App().ResolveCommandSetLines(pause) : await App().ResolveFileImport("cancel");
+  }
   if (!res || (!res.imported && !res.conflict)) return null; // dialog cancelled
   if (res.conflict) {
     const c = await uiChoice({
@@ -2856,22 +3040,59 @@ async function importOneFile(read, what) {
   return res;
 }
 
+// askAmbiguousLines: for each line, its numbers as the pauses or as part of
+// the command (the default the backend gives: pauses in a file PalaTerm
+// wrote, part of the command in one written by hand). The line numbers to
+// read as pauses, or null for やめる.
+function askAmbiguousLines(name, lines) {
+  return new Promise(resolve => {
+    const rows = lines.map((l, i) => `<div style="border-top:1px solid var(--border);padding:8px 0">
+      <div class="muted" style="font-size:12px">${esc(t("{n} 行目", { n: l.line }))}</div>
+      <label style="display:block;margin:4px 0"><input type="radio" name="amb${i}" value="text"${l.default ? "" : " checked"}>
+        ${esc(t("コマンドの一部"))}: <code>${esc(l.asText)}</code> <span class="muted" style="font-size:12px">${esc(t("（待機 1 秒・1 秒）"))}</span></label>
+      <label style="display:block;margin:4px 0"><input type="radio" name="amb${i}" value="pause"${l.default ? " checked" : ""}>
+        ${esc(t("待機秒"))}: <code>${esc(l.asPause)}</code> <span class="muted" style="font-size:12px">${esc(t("（待機 {a} 秒・{b} 秒）", { a: l.pauseSec, b: l.serialSec }))}</span></label>
+    </div>`).join("");
+    const node = h(`<div>
+      <h3>${esc(t("数字で終わる行の読み方"))}</h3>
+      <p style="font-size:13px;margin-top:-6px">${esc(t("「{n}」の次の行は、末尾の 2 つの数字が待機秒なのかコマンドの一部なのか決められません。行ごとに選んでください。", { n: name }))}
+        ${hintI(t("ファイルの中で「# palaterm: cmd=コマンド,待機秒,待機秒」と書いた行は、末尾の 2 つの数字を必ず待機秒として読みます（この確認は出ません）。"))}</p>
+      <div style="max-height:50vh;overflow:auto">${rows}</div>
+      <div class="modal-actions">
+        <button class="btn" id="amb-cancel">${esc(t("やめる"))}</button>
+        <button class="btn primary" id="amb-ok">${esc(t("この読み方で読み込む"))}</button>
+      </div>
+    </div>`);
+    openModal(node, "mid");
+    node.querySelector("#amb-cancel").onclick = () => { closeModal(); resolve(null); };
+    node.querySelector("#amb-ok").onclick = () => {
+      const pause = lines.filter((l, i) => (node.querySelector(`input[name="amb${i}"]:checked`) || {}).value === "pause").map(l => l.line);
+      closeModal(); resolve(pause);
+    };
+  });
+}
+
 // unlockRecover is the lock screen's answer to a failed unlock (app.js
 // doUnlock): when the vault is damaged but its previous generation opens with
 // this password, offer to restore it. True when the vault is open now.
 async function unlockRecover(pw) {
   const info = await App().GetUnlockInfo().catch(() => null);
   if (!info || !info.backupAt) return false;
+  // The vault file gone, its .bak still there (review 2026-12-04 S-3): not
+  // a damaged file, and nothing is kept aside.
+  const gone = !(await App().VaultExists().catch(() => true));
   const ok = await uiConfirm({
     title: t("保管庫を復元"),
-    message: t("保管庫のファイル（data\\palaterm_vault.enc）をこのパスワードで開けませんでした。ファイルが壊れている可能性があります。<br>1 世代前の控え（{at} に保存）はこのパスワードで開けます。控えから復元しますか？", { at: esc(info.backupAt) }) +
+    message: gone
+      ? t("保管庫のファイル（data\\palaterm_vault.enc）が見つかりません。<br>1 世代前の控え（{at} に保存）はこのパスワードで開けます。控えから復元しますか？", { at: esc(info.backupAt) })
+      : t("保管庫のファイル（data\\palaterm_vault.enc）をこのパスワードで開けませんでした。ファイルが壊れている可能性があります。<br>1 世代前の控え（{at} に保存）はこのパスワードで開けます。控えから復元しますか？", { at: esc(info.backupAt) }) +
       `<br><span class="muted" style="font-size:12px">${esc(t("今のファイルは消さずに palaterm_vault.enc.broken-日時 という名前で残します。控えのあとに行った変更は戻りません。"))}</span>`,
     okLabel: t("1 世代前から復元"),
   });
   if (!ok) return false;
   try {
     const kept = await App().RestoreVaultBackup(pw);
-    toast(t("1 世代前の控えから復元しました（壊れていたファイルは data\\{f} として残しました）", { f: kept }), "ok");
+    toast(kept ? t("1 世代前の控えから復元しました（壊れていたファイルは data\\{f} として残しました）", { f: kept }) : t("1 世代前の控えから復元しました"), "ok");
     return true;
   } catch (e) { toast(t("復元できません") + ": " + terr(e), "err"); return false; }
 }

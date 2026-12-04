@@ -134,7 +134,7 @@ func TestReadRefusesHugeFiles(t *testing.T) {
 func TestKeepCredentialsUseGroupCreds(t *testing.T) {
 	inv := labInventory()
 	row := model.Device{Name: "lab-sw1", Host: "192.0.2.10", Conn: model.ConnSSH, Group: "lab", OSType: "generic", UseGroupCreds: true, Enabled: true}
-	kept := keepCredentials(&row, inv.Devices[0])
+	kept := keepCredentials(&row, inv.Devices[0], false)
 	if row.Username != "" || row.Password != "" || row.EnablePassword != "" {
 		t.Errorf("own login kept on a useGroupCreds row: %q %q %q", row.Username, row.Password, row.EnablePassword)
 	}
@@ -142,7 +142,7 @@ func TestKeepCredentialsUseGroupCreds(t *testing.T) {
 		t.Errorf("key file / passphrase not kept: kept=%v %q %q", kept, row.KeyFile, row.KeyPassphrase)
 	}
 	row = model.Device{Name: "lab-sw1", Host: "192.0.2.10", Conn: model.ConnSSH, Group: "lab", OSType: "generic", Enabled: true}
-	keepCredentials(&row, inv.Devices[0])
+	keepCredentials(&row, inv.Devices[0], false)
 	if row.Password != "Lab-Pw1" {
 		t.Errorf("own login not kept on an ordinary row: %q", row.Password)
 	}

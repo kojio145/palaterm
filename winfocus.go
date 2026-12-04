@@ -15,7 +15,7 @@ var (
 	kernel32                = syscall.NewLazyDLL("kernel32.dll")
 	pSetForegroundWindow    = user32.NewProc("SetForegroundWindow")
 	pGetForegroundWindow    = user32.NewProc("GetForegroundWindow")
-	pSetFocus              = user32.NewProc("SetFocus")
+	pSetFocus               = user32.NewProc("SetFocus")
 	pShowWindow             = user32.NewProc("ShowWindow")
 	pEnumWindows            = user32.NewProc("EnumWindows")
 	pEnumChildWindows       = user32.NewProc("EnumChildWindows")
@@ -373,21 +373,139 @@ var (
 // then must not take the keyboard (the rest of what was being typed in the
 // main window went to the device, review 2026-11-23).
 func busyElsewhere() bool {
+	pid, idle, ok := foregroundInput()
+	return ok && int(pid) != os.Getpid() && idle < busyInputMs
+}
+
+// busyInputMs is how recent the last input must be for busyElsewhere.
+const busyInputMs = 1500
+
+// foregroundInput is the foreground window's process and how long ago
+// (ms) the last keyboard or mouse input was; ok false when either cannot
+// be read.
+func foregroundInput() (pid uint32, idleMs uint32, ok bool) {
 	fg, _, _ := pGetForegroundWindow.Call()
 	if fg == 0 {
-		return false
+		return 0, 0, false
 	}
-	var pid uint32
 	pGetWindowThreadProcess.Call(fg, uintptr(unsafe.Pointer(&pid)))
-	if int(pid) == os.Getpid() {
-		return false
-	}
 	li := struct{ cbSize, dwTime uint32 }{cbSize: 8}
 	if r, _, _ := pGetLastInputInfo.Call(uintptr(unsafe.Pointer(&li))); r == 0 {
-		return false
+		return 0, 0, false
 	}
 	now, _, _ := pGetTickCount.Call()
-	return uint32(now)-li.dwTime < 1500
+	return pid, uint32(now) - li.dwTime, true
+}
+
+// busyAtLoginDone is FocusReady's test: a login that finished sinceOpenMs
+// after the window opened must not take the keyboard while the user is at
+// work in another window (busyElsewhere). Within 2 s of opening, the main
+// window (parent) does not count — its 接続 click opened this one — but
+// another window does when it had input after this one opened: typing in
+// another terminal window when a quick login finished sent the rest of it
+// here (review 2026-12-04 A-15). Pure, for the tests.
+//
+// keyIdleMs is how long ago the last input that was not just the mouse
+// moving was (a key, a click, the wheel; see inputKinds), for the quick
+// case only: with 並べて接続 the foreground is a sibling terminal, and
+// moving the mouse across the grid made every quick window flash instead
+// of taking the keyboard (review 2026-12-04 2nd B). Past 2 s any input
+// counts, as before.
+func busyAtLoginDone(sinceOpenMs int, fgPid, ownPid, parentPid, idleMs, keyIdleMs uint32) bool {
+	if fgPid == ownPid || idleMs >= busyInputMs {
+		return false
+	}
+	if sinceOpenMs > 2000 {
+		return true
+	}
+	return fgPid != parentPid && sinceOpenMs >= 0 && keyIdleMs < busyInputMs && keyIdleMs < uint32(sinceOpenMs)
+}
+
+// inputKinds tells input that only moved the mouse from any other
+// (busyAtLoginDone's keyIdleMs). GetLastInputInfo counts a mouse move as
+// input and says nothing of its kind, so it is sampled with the cursor's
+// position: input since the last sample with the cursor where it was is a
+// key, a click or the wheel. A key typed in the same 40 ms as a move reads
+// as a move; typing goes on for longer than that.
+type inputKinds struct {
+	mu      sync.Mutex
+	have    bool   // a first sample taken
+	tick    uint32 // GetLastInputInfo's dwTime at the last sample
+	x, y    int32  // the cursor at the last sample
+	keyTick uint32 // dwTime of the last input that was not only a move
+	keySeen bool
+}
+
+// step takes one sample: the last input's tick and the cursor's position.
+func (k *inputKinds) step(tick uint32, x, y int32) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.have {
+		k.have, k.tick, k.x, k.y = true, tick, x, y
+		return
+	}
+	if tick != k.tick && x == k.x && y == k.y {
+		k.keyTick, k.keySeen = tick, true
+	}
+	k.tick, k.x, k.y = tick, x, y
+}
+
+// keyIdle is keyIdleMs at now (GetTickCount): idleMs when nothing was
+// sampled (as before this was told apart), and "long ago" when sampling
+// saw only moves.
+func (k *inputKinds) keyIdle(now, idleMs uint32) uint32 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.have {
+		return idleMs
+	}
+	if !k.keySeen {
+		return ^uint32(0)
+	}
+	if d := now - k.keyTick; d > idleMs {
+		return d
+	}
+	return idleMs
+}
+
+// termInput is the terminal window's sampler: from its start until its
+// first login is done (FocusReady), at most inputWatchMax.
+var termInput inputKinds
+
+const (
+	inputWatchEvery = 40 * time.Millisecond
+	inputWatchMax   = 30 * time.Second
+)
+
+// watchInputKinds samples into termInput until stop is closed or
+// inputWatchMax has passed.
+func watchInputKinds(stop <-chan struct{}) {
+	defer recoverGo("input kinds")
+	end := time.After(inputWatchMax)
+	tk := time.NewTicker(inputWatchEvery)
+	defer tk.Stop()
+	for {
+		li := struct{ cbSize, dwTime uint32 }{cbSize: 8}
+		var pt struct{ X, Y int32 }
+		r1, _, _ := pGetLastInputInfo.Call(uintptr(unsafe.Pointer(&li)))
+		r2, _, _ := pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+		if r1 != 0 && r2 != 0 {
+			termInput.step(li.dwTime, pt.X, pt.Y)
+		}
+		select {
+		case <-stop:
+			return
+		case <-end:
+			return
+		case <-tk.C:
+		}
+	}
+}
+
+// foregroundKeyIdle is keyIdleMs for idleMs read just now.
+func foregroundKeyIdle(idleMs uint32) uint32 {
+	now, _, _ := pGetTickCount.Call()
+	return termInput.keyIdle(uint32(now), idleMs)
 }
 
 // flashOwnWindow flashes this window's taskbar button until it is brought

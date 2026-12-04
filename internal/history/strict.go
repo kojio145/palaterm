@@ -574,9 +574,87 @@ func extractTypedLogs(logs []string, isHead func(string) bool) ([]typedCmd, int)
 	return cmds, typed
 }
 
+// remoteLogin: a command that logs in from this device to another one
+// (FortiGate's "execute ssh …", Comware's ssh2 / stelnet).
+var remoteLogin = regexp.MustCompile(`(?i)^(do\s+)?(?:execute\s+)?(ssh|ssh2|stelnet|telnet|rlogin|slogin)(\s|$)`)
+
+// hostnameLine: the device's name in a configuration listing (IOS-style
+// "hostname", Comware / VRP "sysname", FortiOS "set hostname", Junos
+// "host-name" / "set system host-name").
+var hostnameLine = regexp.MustCompile(`(?i)^\s*(?:hostname|sysname|host-name|set\s+hostname|set\s+system\s+host-name)\s+"?([^"\s;]+)`)
+
+// deviceNames are the names the before and after logs' listings give the
+// device, lower-cased: the prompts of this device carry one of them.
+func deviceNames(logs ...string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, log := range logs {
+		for _, l := range splitLines(log) {
+			if promptParts(strings.TrimRight(l, " \t")) != nil {
+				continue // typed, not listed
+			}
+			if m := hostnameLine.FindStringSubmatch(l); m != nil {
+				n := strings.ToLower(m[1])
+				if !seen[n] {
+					seen[n] = true
+					out = append(out, n)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// promptHost is the device name a prompt carries ("R1(config-if)#" → "r1",
+// "FG-LAB (port1) #" → "fg-lab", "<lab-sw1>" → "lab-sw1", "ops@srv1>"
+// → "srv1", "A:lab-sw1>config#" → "lab-sw1"); "" when it has none
+// (Yamaha's bare "#").
+func promptHost(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.TrimPrefix(p, "!")
+	p = strings.TrimPrefix(p, "*")
+	if len(p) > 2 && p[1] == ':' && p[0] >= 'A' && p[0] <= 'Z' {
+		p = p[2:]
+	}
+	p = strings.TrimLeft(p, "<[")
+	if i := strings.Index(p, "@"); i >= 0 {
+		p = p[i+1:]
+	}
+	if i := strings.IndexAny(p, " \t(:>#$%]~/"); i >= 0 {
+		p = p[:i]
+	}
+	return strings.ToLower(p)
+}
+
+// isDeviceHost: a prompt's name is the device's — one of names, or the
+// start of one (a prompt that shortens a long name), or a Comware / VRP
+// view of it ("lab-sw1-gigabitethernet1").
+func isDeviceHost(h string, names []string) bool {
+	if h == "" {
+		return false
+	}
+	for _, n := range names {
+		if n == h || strings.HasPrefix(n, h) || strings.HasPrefix(h, n+"-") {
+			return true
+		}
+	}
+	return false
+}
+
 // extractTypedAll is extractTypedLogs with the FortiOS tables and entries
 // the work opened (see fortiContext) as well.
 func extractTypedAll(logs []string, isHead func(string) bool) ([]typedCmd, []string, int) {
+	return extractTypedNamed(logs, isHead, nil)
+}
+
+// extractTypedNamed is extractTypedAll for a device whose names are known
+// (see deviceNames). A session that logs in from the device to another one
+// ("ssh 192.0.2.20" at the device's prompt) types what follows into that
+// other device: those lines are not this device's settings and are left out
+// until the device's own prompt comes back (review 2026-12-04 2nd B). A
+// jump host the session went through first is not the device: its "ssh"
+// is the way in. With no names known nothing is left out.
+func extractTypedNamed(logs []string, isHead func(string) bool, names []string) ([]typedCmd, []string, int) {
 	var out []typedCmd
 	var fgHeads []string
 	seen := map[string]int{}
@@ -597,8 +675,26 @@ func extractTypedAll(logs []string, isHead func(string) bool) ([]typedCmd, []str
 	}
 	for _, ss := range sessions {
 		entries, parents := ss.entries, ss.parents
+		away := false // logged in from the device to another one
 		for i, e := range entries {
 			typed++
+			if len(names) > 0 {
+				host := promptHost(e.prompt)
+				if away {
+					if !isDeviceHost(host, names) {
+						continue
+					}
+					away = false
+				}
+				// At a configuration prompt "ssh …" is a setting (ASA's "ssh
+				// 192.0.2.0 255.255.255.0 inside"); "do ssh …" is the login.
+				m := remoteLogin.FindStringSubmatch(e.cmd)
+				atConfig := strings.HasPrefix(promptMode(e.prompt), "config") || strings.HasPrefix(e.prompt, "[")
+				if m != nil && (m[1] != "" || !atConfig) && isDeviceHost(host, names) {
+					away = true
+					continue
+				}
+			}
 			cmd := e.cmd
 			if cmd == "" || isExecAt(cmd, e.prompt) || strings.HasSuffix(cmd, "?") || strings.HasPrefix(cmd, "!") || strings.HasPrefix(cmd, "#") {
 				// "!" / "#" typed at a prompt is a comment (pasted configuration)

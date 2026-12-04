@@ -37,6 +37,7 @@ var (
 	bareQuit    = regexp.MustCompile(`(?i)^\s*quit\s*$`)
 	fgOneLine   = regexp.MustCompile(`(?i)^\s*set\s+(uuid|snmp-index)\s`)
 	fgEnc       = regexp.MustCompile(`(?i)^\s*set\s+\S+\s+ENC\s`)
+	base64Run   = regexp.MustCompile(`[A-Za-z0-9+/=]{40,}`)
 	encValue    = regexp.MustCompile(`\bENC\b\s*[A-Za-z0-9+/=]{20,}`)
 	uuidWord    = regexp.MustCompile(`(?i)\buuid\b`)
 	uuidValue   = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
@@ -111,6 +112,10 @@ func secretMask(lines []string, secrets bool) []bool {
 			continue
 		}
 		switch {
+		case quotedKey.MatchString(l) && certNameRef(l):
+			// A certificate's or CA's name ("set certificate \"lab-cert\""),
+			// not its body: an ordinary setting whose change shows (review
+			// 2026-12-04 2nd A-4).
 		case quotedKey.MatchString(l):
 			mask[i] = true
 			if !closedQuote(l) {
@@ -134,6 +139,28 @@ func secretMask(lines []string, secrets bool) []bool {
 		}
 	}
 	return mask
+}
+
+// certNameRef says whether a quoted-key line is a one-line reference by
+// name to a certificate or CA ("set certificate \"lab-cert\"", "set ca
+// \"Lab_CA\"") rather than key material: the key is certificate / ca /
+// cert, the quote closes on the line, and the value holds no PEM marker
+// and no long base64 run. Keys (public-key, private-key, ssh-key…) and an
+// image are hidden whatever their length.
+func certNameRef(l string) bool {
+	m := quotedKey.FindStringSubmatch(l)
+	if m == nil || !closedQuote(l) {
+		return false
+	}
+	switch strings.ToLower(m[1]) {
+	case "certificate", "ca", "cert":
+	default:
+		return false
+	}
+	i := strings.Index(l, `"`)
+	v := l[i+1:]
+	v = v[:strings.Index(v, `"`)]
+	return !strings.Contains(v, "-----") && !base64Run.MatchString(v)
 }
 
 // closedQuote says whether the quoted value opened on this line is also

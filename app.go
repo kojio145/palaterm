@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,8 +65,32 @@ type App struct {
 	lang string // UI language, for the backend's own dialogs
 
 	// Host keys pinned by a batch while the vault was locked, saved at the
-	// next unlock.
+	// next unlock — and sealed into data\hostkeys-pending.enc meanwhile, so
+	// an exit before that unlock does not lose them (hostkey_pending.go):
+	// pinKey is the key they are sealed with (derived at the Lock; pinGen
+	// tells a derivation from an earlier lock, pinReady closes when it ends),
+	// pinFileMu orders the file's writes against the unlock that takes it.
 	pendingPins map[string]string
+	pinKey      *pinSealKey
+	pinGen      uint64
+	pinReady    chan struct{}
+	pinFileMu   sync.Mutex
+	// pinFileTaken: the pins an Unlock took in from that file (or carried
+	// over a lock, see below) that no save has written to the vault yet —
+	// nil when there are none. The file is removed at the first save that
+	// succeeds (saveVaultLocked) and when a host key is forgotten
+	// (forgetTakenPinsLocked): left, the next unlock took it in again and
+	// brought back a key the user had since cleared. Kept over a lock
+	// (still unsaved: a failed save, a read-only vault) and written into
+	// the file with that lock's own pins, which used to replace them
+	// (review 2026-12-04 3rd B).
+	pinFileTaken map[string]string
+
+	// runRecent: the run tab's 最近使ったグループ (🔍 探す), newest first, in
+	// memory only — a group name is a customer or site name and goes into
+	// no Web storage, yet the list has to outlive the page reloads of a lock
+	// and a language switch (review 2026-12-04 B, run_recent.go).
+	runRecent []string
 
 	lastDone *RunDone // the last batch's results (GetRunStatus)
 	quitting bool     // ConfirmQuit: close without asking again
@@ -104,6 +129,18 @@ type App struct {
 	// by name: a page reloaded mid-run (ロック → 解錠) rebuilds its rows
 	// from it instead of showing every device as 順番待ち (GetRunStatus).
 	runLast map[string]runpkg.Event
+	// snapSeq counts snapshotLocked's snapshots (persistOr; review 2026-12-04 B).
+	snapSeq uint64
+	// snapBase is the snapshot of a change whose save failed while a later
+	// change had begun (so it could not be put back then): the next failed
+	// save puts the inventory back to it, undoing both; any save that
+	// succeeds clears it (persistOr; review 2026-12-04 2nd B).
+	snapBase *invSnapshot
+	saveSeq  uint64 // vault saves that succeeded (invSnapshot.saves)
+	// snapDone: the snapshots whose persistOr has ended (the recent ones):
+	// snapBase is put back only when every change begun after it has ended
+	// — one still saving would report saved a change put back under it.
+	snapDone map[uint64]bool
 }
 
 // vaultHostKeys is the batch runner's session.HostKeyStore backed by the
@@ -164,10 +201,15 @@ func (a *App) RestoreVaultBackup(password string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := a.Unlock(password); err != nil {
-		return filepath.Base(kept), err
+	// No vault was there to keep (review 2026-12-04 S-3): no name, not ".".
+	name := ""
+	if kept != "" {
+		name = filepath.Base(kept)
 	}
-	return filepath.Base(kept), nil
+	if err := a.Unlock(password); err != nil {
+		return name, err
+	}
+	return name, nil
 }
 
 // AllowOlderSave lets this PalaTerm save a vault a newer one wrote — the
@@ -184,7 +226,13 @@ func (a *App) saveVaultLocked(password string) error {
 	if a.readOnly {
 		return errReadOnly
 	}
-	return vault.Save(a.vaultPath, password, a.inv)
+	err := vault.Save(a.vaultPath, password, a.inv)
+	if err == nil {
+		a.saveSeq++
+		a.snapBase = nil // memory and the vault agree again (persistOr)
+		a.dropTakenPinFileLocked()
+	}
+	return err
 }
 
 // NewApp constructs the backend with the vault stored next to the executable
@@ -274,6 +322,13 @@ func (a *App) pinHostKey(addr, fingerprint string) {
 		}
 		a.pendingPins[addr] = fingerprint
 		a.mu.Unlock()
+		// Kept on disk too (sealed), so quitting before the unlock does not
+		// lose it (review 2026-12-04 B). Not in the handshake: in the
+		// background, a few hundred bytes.
+		go func() {
+			defer recoverGo("writePendingPinsFile")
+			_ = a.writePendingPinsFile()
+		}()
 		return
 	}
 	if a.inv.KnownHostKeys == nil {
@@ -330,6 +385,9 @@ func (a *App) shutdown(ctx context.Context) {
 	// run shows in 実行履歴 as stopped instead of being cut off mid-way.
 	a.stopRunForExit(5 * time.Second)
 	a.waitSchedRuns(5 * time.Second) // the stopped 予約 round writes its line after execBatch returns
+	// Host keys a round pinned while locked, sealed to disk for the next
+	// unlock (the round above has ended: nothing pins after this).
+	a.savePendingPinsForExit(5 * time.Second)
 	closeGUIWindows()
 	closeCmdsetWindows()
 	a.flushPersist()
@@ -399,6 +457,7 @@ func (a *App) ClearHostKeys(id string) error {
 	direct := dev.WithoutBastions() // 踏み台を使わない: pinned under the bare address
 	for _, addr := range []string{dev.OwnHostKeyName(), resolved.OwnHostKeyName(), direct.OwnHostKeyName()} {
 		delete(a.inv.KnownHostKeys, addr)
+		a.forgetTakenPinLocked(addr)
 	}
 	a.mu.Unlock()
 	return a.persist()
@@ -445,6 +504,7 @@ func (a *App) ClearHopHostKeys(id string, hop int) error {
 	} // negative: every hop
 	for _, addr := range hops {
 		delete(a.inv.KnownHostKeys, addr)
+		a.forgetTakenPinLocked(addr)
 	}
 	a.mu.Unlock()
 	return a.persist()
@@ -472,6 +532,8 @@ func (a *App) ClearMyBastionHostKeys() error {
 		via = model.TunnelName(via, addr)
 		delete(a.inv.KnownHostKeys, addr)
 		delete(a.inv.KnownHostKeys, via)
+		a.forgetTakenPinLocked(addr)
+		a.forgetTakenPinLocked(via)
 	}
 	if n == 0 {
 		a.mu.Unlock()
@@ -564,8 +626,46 @@ func defaultVaultPath() string {
 // VaultExists reports whether an encrypted inventory is already present.
 func (a *App) VaultExists() bool { return vault.Exists(a.vaultPath) }
 
+// errVaultBackupsExist refuses a new vault while a copy of an earlier one
+// (.bak / .broken-*) is beside it: creating would delete what may be the
+// last copy of every device. The lock screen offers to restore the backup;
+// discarding it is CreateVaultDiscardingBackups, the user's explicit choice.
+// (review 2026-12-04 S-3)
+var errVaultBackupsExist = errors.New("以前の保管庫の控えがあります")
+
+// VaultBackupState is what the lock screen shows when no vault is there but
+// copies of an earlier one are: a backup that RestoreVaultBackup can put back
+// (Backup, saved at BackupAt) and damaged files kept by an earlier restore
+// (Broken). (review 2026-12-04 S-3)
+type VaultBackupState struct {
+	Backup   bool   `json:"backup,omitempty"`
+	BackupAt string `json:"backupAt,omitempty"`
+	Broken   int    `json:"broken,omitempty"`
+}
+
+// GetVaultBackups reports the copies of an earlier vault beside the vault
+// file (names and counts only; nothing is decrypted).
+func (a *App) GetVaultBackups() VaultBackupState {
+	bak, at, broken := vault.Backups(a.vaultPath)
+	st := VaultBackupState{Backup: bak, Broken: broken}
+	if bak {
+		st.BackupAt = at.Format("2006-01-02 15:04")
+	}
+	return st
+}
+
 // CreateVault initializes a new encrypted inventory with a master password.
-func (a *App) CreateVault(password string) error {
+// A copy of an earlier vault beside it stops it (errVaultBackupsExist).
+func (a *App) CreateVault(password string) error { return a.createVault(password, false) }
+
+// CreateVaultDiscardingBackups creates a new vault after deleting the copies
+// of an earlier one — only when the user chose to discard them on the lock
+// screen. (review 2026-12-04 S-3)
+func (a *App) CreateVaultDiscardingBackups(password string) error {
+	return a.createVault(password, true)
+}
+
+func (a *App) createVault(password string, discard bool) error {
 	if password == "" {
 		return fmt.Errorf("master password required")
 	}
@@ -575,8 +675,13 @@ func (a *App) CreateVault(password string) error {
 	if vault.Exists(a.vaultPath) {
 		return fmt.Errorf("vault already exists")
 	}
-	// A .bak or .broken-* of a vault deleted by hand opens with its old
-	// password: it must not stay beside the new vault.
+	// A .bak or .broken-* of a vault deleted by hand (or lost) may be the
+	// last copy of every device: it is never deleted unasked. Discarded at
+	// the user's choice, it goes: it opens with its old password and must
+	// not stay beside the new vault. (review 2026-12-04 S-3)
+	if bak, _, broken := vault.Backups(a.vaultPath); !discard && (bak || broken > 0) {
+		return errVaultBackupsExist
+	}
 	if err := vault.RemoveBackups(a.vaultPath); err != nil {
 		return fmt.Errorf("以前の vault の控え（.bak / .broken-*）を削除できませんでした: %v", err)
 	}
@@ -600,10 +705,14 @@ func (a *App) CreateVault(password string) error {
 	a.mu.Lock()
 	a.password, a.inv = password, inv
 	a.readOnly, a.unlockInfo = false, UnlockInfo{}
+	a.disarmPinSealLocked()
 	a.schedInv = nil    // the vault itself again
 	a.pendingPins = nil // a new vault starts with no pins from an old one
 	a.lastDone = nil    // nor with the last batch's results (device names) of an old one
+	a.runRecent = nil   // nor with an old one's group names
+	a.pinFileTaken = nil
 	a.mu.Unlock()
+	a.removePendingPinsFile() // nor the file of an old one's (hostkey_pending.go)
 	return nil
 }
 
@@ -614,6 +723,17 @@ func (a *App) Unlock(password string) error {
 	a.mu.Unlock()
 	inv, err := vault.Load(a.vaultPath, password)
 	if err != nil {
+		// No vault file but a backup that opens with this password: the
+		// lock screen offers to restore it (RestoreVaultBackup handles a
+		// missing vault). (review 2026-12-04 S-3)
+		if errors.Is(err, os.ErrNotExist) {
+			if _, at, berr := vault.LoadBackup(a.vaultPath, password); berr == nil {
+				a.mu.Lock()
+				a.unlockInfo.BackupAt = at.Format("2006-01-02 15:04")
+				a.mu.Unlock()
+				return errors.New("保管庫のファイルがありません（1 世代前の控えから復元できます）")
+			}
+		}
 		// A vault that will not open with a password its previous
 		// generation accepts is damaged, not mistyped: offer the backup
 		// (RestoreVaultBackup) instead of only "wrong password".
@@ -925,11 +1045,17 @@ func (a *App) Unlock(password string) error {
 		}
 	}
 	registerProfiles(a.profiles, inv)
+	// Keys pinned while locked before PalaTerm last quit, sealed under this
+	// password (hostkey_pending.go). pinFileMu is held until the file is
+	// gone, so a write of the locked session's pins cannot bring it back.
+	a.pinFileMu.Lock()
+	filePins, havePinFile := a.readPendingPinsFile(password)
 	a.mu.Lock()
 	a.password, a.inv = password, inv
 	a.readOnly = newer
 	a.unlockInfo = info
 	a.schedInv = nil // the vault itself again
+	a.disarmPinSealLocked()
 	// Keys a batch pinned while the vault was locked (see runHostKeys).
 	pins := a.pendingPins
 	a.pendingPins = nil
@@ -941,7 +1067,26 @@ func (a *App) Unlock(password string) error {
 			inv.KnownHostKeys[addr] = fp
 		}
 	}
+	// The file's, and those taken in before the last lock but never saved
+	// (pinFileTaken): only where the vault has no key.
+	taken := a.pinFileTaken
+	if havePinFile || taken != nil {
+		inv.KnownHostKeys = mergeFilePins(inv.KnownHostKeys, taken)
+		inv.KnownHostKeys = mergeFilePins(inv.KnownHostKeys, filePins)
+		a.pinFileTaken = mergeFilePins(maps.Clone(taken), filePins)
+		if a.pinFileTaken == nil {
+			a.pinFileTaken = map[string]string{} // an empty file: still removed at the save
+		}
+	}
+	save := a.pinFileTaken != nil
 	a.mu.Unlock()
+	if save {
+		// Saved now; the save removes the file once the vault holds them
+		// (saveVaultLocked). A vault opened read-only, or a failed save,
+		// keeps the file until a later save succeeds.
+		_ = a.persist()
+	}
+	a.pinFileMu.Unlock()
 	if len(pins) > 0 {
 		a.persistSoon()
 	}
@@ -988,6 +1133,9 @@ func (a *App) Lock() {
 	a.mu.Lock()
 	if a.inv != nil {
 		a.schedInv = schedCopy(a.inv)
+		// The key the host keys pinned while locked are sealed with
+		// (hostkey_pending.go), from the password while it is still known.
+		a.armPinSealLocked(a.password)
 	}
 	a.password, a.inv = "", nil
 	// What the last Unlock found (rekeyed profile names, who saved the
@@ -1075,9 +1223,12 @@ func (a *App) ResetVault(current string) error {
 	}
 	a.password, a.inv = "", nil
 	a.readOnly, a.unlockInfo = false, UnlockInfo{}
+	a.disarmPinSealLocked()
 	a.schedInv = nil
 	a.pendingPins = nil // nothing of the old vault goes into the next one
 	a.lastDone = nil    // nor the last batch's results (its device names, errors, log paths)
+	a.runRecent = nil   // nor its group names
+	a.pinFileTaken = nil
 	a.pendingImport, a.importPath, a.listPath = nil, "", ""
 	a.mu.Unlock()
 	// The GUI windows are logged into the devices just deleted: they close
@@ -1089,6 +1240,8 @@ func (a *App) ResetVault(current string) error {
 	closeViewerWindows()
 	a.sendToTerminals(termCloseLine)
 	forgetBook()
+	// The host keys its locked rounds pinned (hostkey_pending.go).
+	a.removePendingPinsFile()
 	a.resetSchedFiles() // the old vault's schedule names, device names and log paths in data\
 	if err := os.Remove(a.vaultPath); err != nil && !os.IsNotExist(err) {
 		return err
@@ -1188,32 +1341,33 @@ func (a *App) SaveProfile(p profile.Profile) error {
 	if isNew {
 		p.Key = a.freeProfileKeyLocked(p.Name)
 	}
-	found := false
-	var old profile.Profile // the version replaced (the registry gets it back on a failed save)
+	// Every name is checked before anything changes, and the snapshot is
+	// taken before the replace: a refused name or a failed save used to
+	// leave the new version in memory (review 2026-12-04 A-6).
 	for i := range a.inv.CustomProfiles {
 		q := &a.inv.CustomProfiles[i]
 		if q.Key != p.Key && strings.EqualFold(q.Name, p.Name) {
 			a.mu.Unlock()
 			return fmt.Errorf("同名のプロファイル「%s」が既にあります", q.Name)
 		}
+	}
+	snap := a.snapshotLocked()
+	found := false
+	for i := range a.inv.CustomProfiles {
+		q := &a.inv.CustomProfiles[i]
 		if q.Key == p.Key {
-			old = *q
 			*q = p
 			found = true
 		}
 	}
-	snap := a.snapshotLocked()
 	if !found {
 		a.inv.CustomProfiles = append(a.inv.CustomProfiles, p)
 	}
 	a.mu.Unlock()
 	a.profiles.Add(profile.Quote(p))
 	if err := a.persistOr(snap, nil); err != nil {
-		if found {
-			a.profiles.Add(profile.Quote(old))
-		} else {
-			a.profiles.Remove(p.Key)
-		}
+		// The registry as the inventory now has it (review 2026-12-04 B).
+		a.unregisterImported(&p)
 		return err
 	}
 	return nil
@@ -1375,6 +1529,7 @@ func (a *App) SaveDevice(d model.Device) error {
 	}
 	if idx < 0 || a.inv.Devices[idx].Name != d.Name || a.inv.Devices[idx].Group != d.Group {
 		if a.inv.DeviceNameTaken(d.Group, d.Name, d.ID) {
+			a.snapDropLocked(snap)
 			a.mu.Unlock()
 			return errDeviceNameTaken(d.Group, d.Name)
 		}
@@ -1416,12 +1571,17 @@ func (a *App) SaveDevice(d model.Device) error {
 type invSnapshot struct {
 	of   *model.Inventory // the inventory the copy was taken of
 	copy *model.Inventory
+	seq  uint64 // a.snapSeq when taken
+	// saves is a.saveSeq when taken: a save since then (any, a change made
+	// under the same lock after the snapshot) wrote this change to the vault.
+	saves uint64
 }
 
 // snapshotLocked (caller holds a.mu, a.inv != nil) copies the inventory
 // before the binding changes it.
 func (a *App) snapshotLocked() invSnapshot {
-	return invSnapshot{of: a.inv, copy: a.inv.Clone()}
+	a.snapSeq++
+	return invSnapshot{of: a.inv, copy: a.inv.Clone(), seq: a.snapSeq, saves: a.saveSeq}
 }
 
 // persistOr saves the vault; a failed save puts the inventory back as snap
@@ -1432,16 +1592,82 @@ func (a *App) snapshotLocked() invSnapshot {
 func (a *App) persistOr(snap invSnapshot, stopped []SchedLogEntry) error {
 	if err := a.persist(); err != nil {
 		a.mu.Lock()
-		if a.inv != nil && a.inv == snap.of {
-			keys := a.inv.KnownHostKeys
-			*a.inv = *snap.copy
-			a.inv.KnownHostKeys = keys
+		// Put back only when no other change has begun since the snapshot
+		// (a later snapshot): putting it back would also undo that change,
+		// which may be saved — and reported saved — by its own save.
+		// (review 2026-12-04 B)
+		// A change that began earlier and failed meanwhile left itself in
+		// memory for this one to undo (snapBase): put back to before it too —
+		// saves failing one over the other left the first in memory, never
+		// saved (review 2026-12-04 2nd B).
+		a.snapEndedLocked(snap.seq)
+		if a.inv != nil && a.inv == snap.of && a.saveSeq == snap.saves {
+			if b := a.snapBase; a.snapSeq != snap.seq && (b == nil || b.of != a.inv) {
+				s := snap
+				a.snapBase = &s
+			}
+			var back *model.Inventory
+			if b := a.snapBase; b != nil && b.of == a.inv && a.endedBetweenLocked(b.seq, a.snapSeq+1) {
+				// Every change begun since has ended, failed: back to the vault.
+				back, a.snapBase = b.copy, nil
+			} else if a.snapSeq == snap.seq {
+				back = snap.copy
+			}
+			if back != nil {
+				keys := a.inv.KnownHostKeys
+				*a.inv = *back
+				a.inv.KnownHostKeys = keys
+			}
 		}
 		a.mu.Unlock()
 		return err
 	}
+	a.mu.Lock()
+	a.snapEndedLocked(snap.seq)
+	a.mu.Unlock()
 	a.logStopped(stopped)
 	return nil
+}
+
+// snapEndedLocked records that the change snapshot seq began has ended its
+// save (caller holds a.mu). Only the recent ones are kept: one too old to
+// be found counts as still saving, and the failed save then puts back
+// only its own change, as before.
+func (a *App) snapEndedLocked(seq uint64) {
+	if a.snapDone == nil {
+		a.snapDone = map[uint64]bool{}
+	}
+	a.snapDone[seq] = true
+	for k := range a.snapDone {
+		if k+snapDoneKeep < a.snapSeq {
+			delete(a.snapDone, k)
+		}
+	}
+}
+
+const snapDoneKeep = 64
+
+// snapDropLocked ends a change that saves nothing after all (refused, or
+// nothing changed) without calling persistOr (caller holds a.mu). Left
+// unrecorded, it would count as still saving: a failed save overlapping it
+// could then not put back an earlier failed change (endedBetweenLocked),
+// left in memory but never saved (review 2026-12-04 3rd B).
+func (a *App) snapDropLocked(snap invSnapshot) {
+	a.snapEndedLocked(snap.seq)
+}
+
+// endedBetweenLocked: every change begun after snapshot from and before
+// snapshot to has ended its save (caller holds a.mu).
+func (a *App) endedBetweenLocked(from, to uint64) bool {
+	if to-from > snapDoneKeep {
+		return false
+	}
+	for s := from + 1; s < to; s++ {
+		if !a.snapDone[s] {
+			return false
+		}
+	}
+	return true
 }
 
 // ensureGroupExists adds a group entry if the name is new (caller holds a.mu).
@@ -2063,6 +2289,7 @@ func (a *App) RenameDeviceGroup(oldName, newName string) error {
 	}
 	renameSchedGroup(a.inv, oldName, newName)
 	renameGridDrafts(a.inv, oldName, newName)
+	renameFillGroup(a.inv, oldName, newName)
 	a.mu.Unlock()
 	return a.persistOr(snap, nil)
 }
@@ -2482,6 +2709,10 @@ type RunRequest struct {
 	// of the same group and stage, not a 予約's and not an interactive
 	// folder; anything else falls back to a new folder (RunDone.RetryFallback).
 	RetryDir string `json:"retryDir,omitempty"`
+	// Merge: a row's ⚡ or a ↻ of the unfinished rows — what GetRunStatus
+	// keeps is the last batch with these rows over it (keptRunDone), not
+	// these rows alone. The run itself is the same.
+	Merge bool `json:"merge,omitempty"`
 }
 
 // AdHocSetName names the commands typed in the run tab for one run (in the
@@ -2506,6 +2737,9 @@ type RunDone struct {
 	// folder (RunDir) instead.
 	RetryFallback    bool   `json:"retryFallback,omitempty"`
 	RetryFallbackWhy string `json:"retryFallbackWhy,omitempty"`
+	// Marks: the rows a ⚡ left over a real batch, in the copy GetRunStatus
+	// keeps (keptRunDone); never in the run:done event.
+	Marks map[string]RunRowMark `json:"marks,omitempty"`
 }
 
 // RunWith runs with the full set of per-run choices (stage, dry run, group,
@@ -2823,7 +3057,7 @@ func (a *App) execBatch(ctx context.Context, cancel context.CancelFunc, snap *mo
 	if sched == "" {
 		r := req
 		done.Request = &r
-		a.lastDone = &done
+		a.lastDone = keptRunDone(a.lastDone, done, req)
 	}
 	a.mu.Unlock()
 	return done
@@ -3142,6 +3376,8 @@ func (a *App) SaveChecklist(cl model.Checklist) error {
 		a.mu.Unlock()
 		return errVaultLocked
 	}
+	// A failed save puts the list back (review 2026-12-04 B).
+	snap := a.snapshotLocked()
 	found := false
 	for i := range a.inv.Checklists {
 		if a.inv.Checklists[i].Name == cl.Name {
@@ -3153,7 +3389,7 @@ func (a *App) SaveChecklist(cl model.Checklist) error {
 		a.inv.Checklists = append(a.inv.Checklists, cl)
 	}
 	a.mu.Unlock()
-	return a.persist()
+	return a.persistOr(snap, nil)
 }
 
 // ChecklistExists reports whether a checklist of that name is there (the
@@ -3207,9 +3443,10 @@ func (a *App) RenameChecklist(oldName, newName string) error {
 		a.mu.Unlock()
 		return fmt.Errorf("チェックリスト「%s」がありません", oldName)
 	}
+	snap := a.snapshotLocked() // a failed save puts the name back (review 2026-12-04 B)
 	a.inv.Checklists[idx].Name = newName
 	a.mu.Unlock()
-	return a.persist()
+	return a.persistOr(snap, nil)
 }
 
 // DeleteChecklist removes a checklist.
@@ -3222,6 +3459,7 @@ func (a *App) DeleteChecklist(name string) error {
 		a.mu.Unlock()
 		return errVaultLocked
 	}
+	snap := a.snapshotLocked() // a failed save puts it back (review 2026-12-04 B)
 	kept := a.inv.Checklists[:0]
 	for _, c := range a.inv.Checklists {
 		if c.Name != name {
@@ -3230,7 +3468,7 @@ func (a *App) DeleteChecklist(name string) error {
 	}
 	a.inv.Checklists = kept
 	a.mu.Unlock()
-	return a.persist()
+	return a.persistOr(snap, nil)
 }
 
 // ParseChecklistText reads a checklist typed like a configuration excerpt
@@ -3433,8 +3671,15 @@ func (a *App) deviceVersions(name, group string, byGroup bool) ([]DeviceVersion,
 	}
 	a.mu.Lock()
 	var tok logstore.StageTokens
+	twin := false // an ungrouped device of the same name besides this one
 	if a.inv != nil {
 		tok = a.inv.Settings.StageTokens()
+		for _, d := range a.inv.Devices {
+			if group != "" && d.Group == "" && d.Name == name {
+				twin = true
+				break
+			}
+		}
 	}
 	a.mu.Unlock()
 	runs, err := history.List(a.logRoot(), tok)
@@ -3445,10 +3690,11 @@ func (a *App) deviceVersions(name, group string, byGroup bool) ([]DeviceVersion,
 	var stats []os.FileInfo
 	for _, r := range runs {
 		// A run with no group (a folder dropped into the log folder, a
-		// run of ungrouped devices) belongs to no group: it stays in
-		// every group's list of the name, as it did when versions were
-		// listed by name alone.
-		if byGroup && r.Group != group && r.Group != "" {
+		// run of ungrouped devices) stays in every group's list of the
+		// name, as it did when versions were listed by name alone —
+		// unless an ungrouped device of the name exists (see
+		// history.VersionRunOf).
+		if byGroup && !history.VersionRunOf(r, group, twin) {
 			continue
 		}
 		for _, d := range r.Devices {
@@ -3551,7 +3797,9 @@ func (a *App) OpenRunFolder(dir string) error {
 	if err := a.underLogRoot(dir); err != nil {
 		return err
 	}
-	return startExplorer(dir)
+	// A file is shown selected in its folder, never handed to Explorer to
+	// open (run) — the page names the path (review 2026-12-04 B).
+	return openInExplorer(dir)
 }
 
 // logRoot is the absolute log folder from the settings (locked: logs/).
@@ -4174,7 +4422,7 @@ const termEventClearHostKey = "PALATERM clear-hostkey"
 // appVersion is recorded in bundle manifests. The About screen has its own
 // copy (APP_VERSION in frontend/dist/app.js) and the exe resource lives in
 // build/windows/winres.json — bump all three together.
-const appVersion = "1.10.10"
+const appVersion = "1.10.11"
 
 // FileImport is what reading one command-set or OS-profile file did. When a
 // set / profile of that name is already there (and differs), nothing was
@@ -4187,12 +4435,19 @@ type FileImport struct {
 	Same     bool   `json:"same,omitempty"` // already there exactly so: nothing to do
 	Conflict string `json:"conflict,omitempty"`
 	AltName  string `json:"altName,omitempty"`
+	// Ambiguous: lines of a command set file whose last numbers may be
+	// pauses or part of the command; nothing is imported until the page
+	// says how each goes (ResolveCommandSetLines) or drops the file
+	// (ResolveFileImport "cancel") (2nd final review 2026-12-04 A-2).
+	Ambiguous []bundle.AmbiguousLine `json:"ambiguous,omitempty"`
 }
 
-// pendingImport is a read file waiting for the answer to its conflict.
+// pendingImport is a read file waiting for the answer to its conflict, or
+// (text) a command set file waiting for how its ambiguous lines are read.
 type pendingImport struct {
 	set  *model.CommandSet
 	prof *profile.Profile
+	text string // with set: re-read with the answer (ResolveCommandSetLines)
 }
 
 // Answers to a FileImport conflict.
@@ -4236,14 +4491,16 @@ func (a *App) importSetLocked(set model.CommandSet, choice string) FileImport {
 	}
 	switch choice {
 	case importReplace:
-		cur.Commands, cur.PauseOff = set.Commands, set.PauseOff
+		// Default (全行の待ち方) too: it was left as it was (review 2026-12-04 B).
+		cur.Commands, cur.PauseOff, cur.Default = set.Commands, set.PauseOff, set.Default
 		return FileImport{Name: set.Name, Imported: true}
 	case importRename:
 		set.Name = freeName(set.Name, taken)
 		a.inv.CommandSets = append(a.inv.CommandSets, set)
 		return FileImport{Name: set.Name, Imported: true}
 	}
-	if cur.PauseOff == set.PauseOff && reflect.DeepEqual(normCommands(cur.Commands), normCommands(set.Commands)) {
+	if cur.PauseOff == set.PauseOff && reflect.DeepEqual(normCommands(cur.Commands), normCommands(set.Commands)) &&
+		reflect.DeepEqual(cur.Default, set.Default) {
 		return FileImport{Name: set.Name, Imported: true, Same: true}
 	}
 	return FileImport{Name: set.Name, Conflict: cur.Name, AltName: freeName(set.Name, taken)}
@@ -4329,12 +4586,15 @@ func (a *App) ResolveFileImport(choice string) (FileImport, error) {
 		a.mu.Unlock()
 		return FileImport{}, errVaultLocked
 	}
-	if pend == nil || (choice != importReplace && choice != importRename) {
+	// A file still waiting for how its lines are read (pend.text) has no
+	// set to import yet: any answer here drops it.
+	if pend == nil || pend.text != "" || (choice != importReplace && choice != importRename) {
 		a.mu.Unlock()
 		return FileImport{}, nil
 	}
 	var res FileImport
 	var changed *profile.Profile
+	snap := a.snapshotLocked() // a failed save puts it back (review 2026-12-04 B)
 	if pend.set != nil {
 		res = a.importSetLocked(*pend.set, choice)
 	} else {
@@ -4344,7 +4604,11 @@ func (a *App) ResolveFileImport(choice string) (FileImport, error) {
 	if changed != nil {
 		a.profiles.Add(profile.Quote(*changed))
 	}
-	return res, a.persist()
+	if err := a.persistOr(snap, nil); err != nil {
+		a.unregisterImported(changed)
+		return FileImport{}, err
+	}
+	return res, nil
 }
 
 // ImportCommandSetFile reads one "コマンド,リモート秒,シリアル秒" file into a
@@ -4369,7 +4633,7 @@ func (a *App) ImportCommandSetFile() (FileImport, error) {
 	if err != nil {
 		return FileImport{}, err
 	}
-	set, err := bundle.ParseCommandSet(string(data))
+	set, amb, err := bundle.ParseCommandSetWith(string(data), nil)
 	if err != nil {
 		return FileImport{}, err
 	}
@@ -4377,22 +4641,73 @@ func (a *App) ImportCommandSetFile() (FileImport, error) {
 	if set.Name == "" {
 		set.Name = "imported"
 	}
+	if len(amb) > 0 {
+		// The page asks how each line goes before anything is imported.
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.inv == nil {
+			return FileImport{}, errVaultLocked
+		}
+		a.pendingImport = &pendingImport{set: &model.CommandSet{Name: set.Name}, text: string(data)}
+		return FileImport{Name: set.Name, Ambiguous: amb}, nil
+	}
+	return a.importReadSet(set)
+}
 
+// ResolveCommandSetLines answers the Ambiguous lines the last
+// ImportCommandSetFile reported: pauseLines are the line numbers whose last
+// two numbers are their pauses, the others' are part of the command. The
+// set then imports as ImportCommandSetFile would have (a name conflict is
+// asked about as before).
+func (a *App) ResolveCommandSetLines(pauseLines []int) (FileImport, error) {
+	defer recoverBound(a.ctx, "ResolveCommandSetLines")
+	a.mu.Lock()
+	pend := a.pendingImport
+	a.pendingImport = nil
+	locked := a.inv == nil
+	a.mu.Unlock()
+	if locked {
+		return FileImport{}, errVaultLocked
+	}
+	if pend == nil || pend.set == nil || pend.text == "" {
+		return FileImport{}, nil
+	}
+	choice := map[int]bool{}
+	for _, n := range pauseLines {
+		choice[n] = true
+	}
+	set, _, err := bundle.ParseCommandSetWith(pend.text, choice)
+	if err != nil {
+		return FileImport{}, err
+	}
+	set.Name = pend.set.Name
+	return a.importReadSet(set)
+}
+
+// importReadSet imports a command set read from a file (ImportCommandSetFile,
+// ResolveCommandSetLines): added, or a name conflict left for the page.
+func (a *App) importReadSet(set model.CommandSet) (FileImport, error) {
 	a.mu.Lock()
 	if a.inv == nil {
 		a.mu.Unlock()
 		return FileImport{}, errVaultLocked
 	}
+	snap := a.snapshotLocked() // a failed save takes it out again (review 2026-12-04 B)
 	res := a.importSetLocked(set, "")
 	a.pendingImport = nil
 	if res.Conflict != "" {
 		a.pendingImport = &pendingImport{set: &set}
 	}
-	a.mu.Unlock()
 	if !res.Imported || res.Same {
+		a.snapDropLocked(snap)
+		a.mu.Unlock()
 		return res, nil
 	}
-	return res, a.persist()
+	a.mu.Unlock()
+	if err := a.persistOr(snap, nil); err != nil {
+		return FileImport{}, err
+	}
+	return res, nil
 }
 
 // ImportOSProfileFile reads one exported profile JSON (see
@@ -4427,17 +4742,49 @@ func (a *App) ImportOSProfileFile() (FileImport, error) {
 		a.mu.Unlock()
 		return FileImport{}, errVaultLocked
 	}
+	snap := a.snapshotLocked() // a failed save takes it out again (review 2026-12-04 B)
 	res, changed := a.importProfileLocked(p, "")
 	a.pendingImport = nil
 	if res.Conflict != "" {
 		a.pendingImport = &pendingImport{prof: &p}
 	}
-	a.mu.Unlock()
 	if changed == nil {
+		a.snapDropLocked(snap)
+		a.mu.Unlock()
 		return res, nil
 	}
+	a.mu.Unlock()
 	a.profiles.Add(profile.Quote(*changed))
-	return res, a.persist()
+	if err := a.persistOr(snap, nil); err != nil {
+		a.unregisterImported(changed)
+		return FileImport{}, err
+	}
+	return res, nil
+}
+
+// unregisterImported puts the runtime registry back after a file import of
+// changed failed to save: the profile the restored inventory has under its
+// key, or none (review 2026-12-04 B).
+func (a *App) unregisterImported(changed *profile.Profile) {
+	if changed == nil {
+		return
+	}
+	var back *profile.Profile
+	a.mu.Lock()
+	if a.inv != nil {
+		for i := range a.inv.CustomProfiles {
+			if a.inv.CustomProfiles[i].Key == changed.Key {
+				p := a.inv.CustomProfiles[i]
+				back = &p
+			}
+		}
+	}
+	a.mu.Unlock()
+	if back != nil {
+		a.profiles.Add(profile.Quote(*back))
+	} else {
+		a.profiles.Remove(changed.Key)
+	}
 }
 
 // ---- 一式 (bundle) export / import ----
@@ -4646,17 +4993,10 @@ func (a *App) ApplyImport(path, targetGroup string, overwriteShared bool) (*bund
 	}
 	if err := a.persistOr(snap, stopped); err != nil {
 		// The registry follows the inventory back: a profile the bundle
-		// brought in goes, one it replaced comes back.
-		had := map[string]profile.Profile{}
-		for _, p := range snap.copy.CustomProfiles {
-			had[p.Key] = p
-		}
-		for _, p := range changed {
-			if old, ok := had[p.Key]; ok {
-				a.profiles.Add(profile.Quote(old))
-			} else {
-				a.profiles.Remove(p.Key)
-			}
+		// brought in goes, one it replaced comes back (as the inventory
+		// now has it: review 2026-12-04 B).
+		for i := range changed {
+			a.unregisterImported(&changed[i])
 		}
 		return nil, err
 	}
@@ -4733,7 +5073,9 @@ func (a *App) OpenExportFolder(dir string) error {
 	if err := underRoot(filepath.Join(exeDir(), "export"), abs, "export フォルダの外は開けません"); err != nil {
 		return err
 	}
-	return startExplorer(abs)
+	// A file is shown selected in its folder, never opened (run)
+	// (review 2026-12-04 B).
+	return openInExplorer(abs)
 }
 
 // OpenExportFile opens a file written under export\ (a comparison's HTML

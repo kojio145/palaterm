@@ -423,12 +423,18 @@ func (e *expecter) SendRaw(s string) error {
 // transcript captured so far is flushed to sink (so the terminal opens showing
 // the login banner and current prompt), and every subsequent byte is forwarded
 // to sink instead of being buffered for Expect.
+//
+// The transcript reaches sink with mu still held: the read loop, which
+// takes the sink under mu, cannot forward a newer chunk ahead of it (the
+// screen and the log had the two once the wrong way round, review
+// 2026-12-04 B). The sinks (the terminal window's log and screen) never
+// call back into the expecter.
 func (e *expecter) StartRaw(sink func([]byte)) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	pending := e.transcript.String()
 	e.buf.Reset()
 	e.rawSink = sink
-	e.mu.Unlock()
 	if pending != "" {
 		sink([]byte(pending))
 	}
@@ -438,14 +444,16 @@ func (e *expecter) StartRaw(sink func([]byte)) {
 // screen (streamed by a tee while the login ran): that part goes to logged
 // only, everything after it to sink. Taken and switched in one step, so no
 // byte is shown twice or lost in between.
+// As in StartRaw, logged gets that part with mu held, ahead of any newer
+// chunk the read loop hands sink.
 func (e *expecter) StartRawShown(sink, logged func([]byte)) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	pending := e.transcript.String()
 	e.dropped += len(pending)
 	e.transcript.Reset()
 	e.buf.Reset()
 	e.rawSink = sink
-	e.mu.Unlock()
 	if pending != "" && logged != nil {
 		logged([]byte(pending))
 	}

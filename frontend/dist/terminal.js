@@ -15,6 +15,38 @@ function bytesToB64(bytes) {
   return btoa(bin);
 }
 
+// ---- Drops from outside (every window loads this file) ----
+// A file or a link dragged onto a window from outside (Explorer, a browser)
+// is not taken: WebView2 would otherwise navigate the page to it, leaving a
+// terminal window blank with its session alive, and the main window on a
+// page that is not PalaTerm's (review 2026-12-04 2nd A-8). Wails' own
+// DisableWebViewDrop (main.go) does not take effect on Windows in v2.9.2:
+// it is applied before the WebView2 exists. Drags inside the page (group
+// cards, rows) and text dropped into a field from outside go on as before.
+// A drag that starts in this page carries a mark of its own (added beside
+// what the page's handlers set); no state is kept, so a drag whose source
+// is redrawn away (its dragend never reaching document) cannot leave the
+// window taking outside drops (review 2026-12-04 3rd B).
+(function guardOutsideDrops() {
+  const MARK = "application/x-palaterm";
+  document.addEventListener("dragstart", e => {
+    try { if (e.dataTransfer) e.dataTransfer.setData(MARK, "1"); } catch (err) {}
+  }, true);
+  const field = el => !!(el && el.closest && el.closest("input, textarea, [contenteditable]:not([contenteditable='false'])"));
+  const fromOutside = e => {
+    const types = e.dataTransfer ? [...e.dataTransfer.types] : [];
+    if (types.includes(MARK)) return false;
+    return types.includes("Files") || !field(e.target);
+  };
+  // Bubbling, on window: the page's own handlers have had their say.
+  window.addEventListener("dragover", e => {
+    if (!fromOutside(e) || e.defaultPrevented) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+  });
+  window.addEventListener("drop", e => { if (fromOutside(e)) e.preventDefault(); });
+})();
+
 // ---- 貼り付けの確認ウィンドウ（PalaTerm.exe --paste）----
 async function bootPasteWindow() {
   document.getElementById("lock").classList.add("hidden");
@@ -30,7 +62,7 @@ async function bootPasteWindow() {
       <button class="btn sm" id="pw-font-inc" data-tip="${esc(t("文字を大きく（Ctrl++）"))}">A+</button>
     </div>
     <div id="pw-info" class="muted" style="font-size:12px;margin-bottom:8px"></div>
-    ${req.bcast > 0 ? `<div id="pw-bcast" style="font-size:13px;font-weight:600;margin-bottom:8px;padding:6px 10px;border:1px solid #f97316;border-radius:8px;background:#431407;color:#fed7aa">${esc(t("同時入力中: この内容はほかの {n} 台の窓にも送られます", { n: req.bcast }))}</div>` : ""}
+    ${req.bcast > 0 || req.relay ? `<div id="pw-bcast" style="font-size:13px;font-weight:600;margin-bottom:8px;padding:6px 10px;border:1px solid #f97316;border-radius:8px;background:#431407;color:#fed7aa">${esc(req.bcast > 0 ? t("同時入力中: この内容はほかの {n} 台の窓にも送られます", { n: req.bcast }) : t("同時入力中: 貼り付けた時点で入力を受け付けている窓すべてにも送られます"))}</div>` : ""}
     <textarea id="pw-text" spellcheck="false" style="flex:1;min-height:120px;width:100%;resize:none;background:#0b0e13;color:#d6dee8;border:1px solid var(--border);border-radius:8px;padding:8px;font-family:Consolas,monospace;font-size:13px;white-space:pre;overflow:auto"></textarea>
     <label style="display:flex;align-items:center;gap:6px;color:#c7d0dc;font-size:12px;margin:8px 0 12px"><input type="checkbox" id="pw-cr" style="width:auto"> ${esc(t("最後に Enter を送る"))}</label>
     <div class="modal-actions" style="margin-top:0">
@@ -57,13 +89,26 @@ async function bootPasteWindow() {
   const info = () => { document.getElementById("pw-info").textContent = t("{n} 行。各行の末尾は Enter として機器へ送られます。内容はここで編集できます。", { n: ta.value.split(/\r\n|\r|\n/).length }); };
   info();
   ta.addEventListener("input", info);
+  // Enter and 貼り付け count only once the window has been on screen a
+  // moment (pasteArmMs): a spare comes up some 70 ms after Alt+V, and an
+  // Enter typed straight after Alt+V pasted with no look at the text
+  // (review 2026-12-04 S-4). From paste:shown, which the backend sends once
+  // the window is shown — a hidden page's timers are no clock for that —
+  // or, for a window on screen already, from when it came up (Shown: ms
+  // on screen, -1 hidden; a window that is not a spare, from when its
+  // page has drawn this — Focus below — not from the process start).
+  let shownAt = 0;
+  const markShown = ago => { if (!shownAt) shownAt = Date.now() - (ago || 0); };
+  rt().EventsOn("paste:shown", () => markShown(0));
+  (P().Shown ? P().Shown() : Promise.resolve(pasteArmMs)).then(ms => { if (ms >= 0) markShown(ms); }).catch(() => markShown(0));
+  const armed = () => !!shownAt && Date.now() - shownAt >= pasteArmMs;
   const submit = () => P().Submit(ta.value, cr.checked);
   const cancel = () => P().Cancel();
   // The terminal locked (paste_app.go dump): hand back the text as it is
   // now, edits included; the terminal keeps it for after the unlock and
   // this window closes. Nothing is sent to the device.
   rt().EventsOn("paste:dump", () => P().Draft(ta.value, cr.checked).catch(() => {}));
-  document.getElementById("pw-ok").onclick = submit;
+  document.getElementById("pw-ok").onclick = e => { if (!armed()) { e.preventDefault(); return; } submit(); };
   document.getElementById("pw-cancel").onclick = cancel;
   // Keys work wherever the focus happens to be: Enter pastes the moment the
   // window appears, before any click into the textarea.
@@ -78,7 +123,11 @@ async function bootPasteWindow() {
     // (Tab to キャンセル, then Enter) it is that button's own click, as
     // anywhere else — it used to paste from the キャンセル button too.
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.isComposing && e.keyCode !== 229) {
-      if (e.target && e.target.tagName === "BUTTON") return;
+      // Too soon after the window appeared, or a held-down Enter: nothing
+      // (S-4). On 貼り付け itself too, which Enter would click.
+      const onBtn = e.target && e.target.tagName === "BUTTON";
+      if ((e.repeat || !armed()) && (!onBtn || e.target.id === "pw-ok")) { e.preventDefault(); return; }
+      if (onBtn) return;
       e.preventDefault(); submit();
     }
   });
@@ -88,8 +137,20 @@ async function bootPasteWindow() {
   // The OS window may become active a beat after the page is ready; keep
   // asking for the foreground and refocusing until it sticks.
   [100, 400, 900].forEach(ms => setTimeout(() => { if (document.activeElement !== ta) grab(); }, ms));
-  P().Focus().catch(() => {});
+  // After Focus, ask Shown once more: paste:shown may not have reached this
+  // page (sent before the runtime was ready), and shownAt would stay 0 —
+  // Enter and 貼り付け dead for good (review 2026-12-04 3rd B). A spare not
+  // shown yet answers -1 and waits for paste:shown as before.
+  P().Focus()
+    .then(() => (P().Shown ? P().Shown() : -1))
+    .then(ms => { if (ms >= 0) markShown(ms); })
+    .catch(() => markShown(0));
 }
+
+// pasteArmMs is how long a paste confirmation (the window, or the dialog in
+// the terminal window) has been on screen before Enter or 貼り付け pastes
+// (review 2026-12-04 S-4).
+const pasteArmMs = 400;
 
 // The paste confirmation's 最後に Enter を送る: on until the user turns it
 // off, and from then on what they last chose (shared by every window: they
@@ -343,14 +404,20 @@ async function bootTerminalWindow() {
   // Whether the inline dialog's text goes to the other windows: decided
   // when it opens, as it says (the backend does the same for the window).
   let inlineRelay = false;
+  let inlineShownAt = 0; // when the dialog opened: Enter waits pasteArmMs (S-4)
+  const inlineArmed = () => Date.now() - inlineShownAt >= pasteArmMs;
   function openPasteDialogInline(text, withCR, single) {
     if (closed) return;
+    inlineShownAt = Date.now();
     pasteText.value = text;
     pasteCr.checked = single ? !!withCR : (!!withCR || pasteCrPref());
     inlineRelay = bc.join;
     const n = text.split(/\r\n|\r|\n/).length;
     pasteInfo.textContent = t("{n} 行。各行の末尾は Enter として機器へ送られます。内容はここで編集できます。", { n })
-      + (inlineRelay && bcPeers() > 0 ? "　" + t("同時入力中: この内容はほかの {n} 台の窓にも送られます", { n: bcPeers() }) : "");
+      // Not said while this window is back on the jump host / a login
+      // prompt (bc.ready off): the backend relays nothing from there (A-1,
+      // review 2026-12-04 3rd B). Sending itself is left to the backend.
+      + (inlineRelay && bc.ready ? "　" + (bcPeers() > 0 ? t("同時入力中: この内容はほかの {n} 台の窓にも送られます", { n: bcPeers() }) : t("同時入力中: 貼り付けた時点で入力を受け付けている窓すべてにも送られます")) : "");
     pasteDlg.classList.remove("hidden");
     pasteText.focus();
     pasteText.setSelectionRange(0, 0);
@@ -393,12 +460,13 @@ async function bootTerminalWindow() {
   function pasteFromClipboard(withCR) {
     Term().GetClipboard().then(txt => { if (txt) pasteOrConfirm(txt, withCR); }).catch(() => {});
   }
-  document.getElementById("tw-paste-ok").onclick = confirmPaste;
+  document.getElementById("tw-paste-ok").onclick = e => { if (!inlineArmed()) { e.preventDefault(); return; } confirmPaste(); };
   pasteCr.addEventListener("change", () => setPasteCrPref(pasteCr.checked));
   document.getElementById("tw-paste-cancel").onclick = closePasteDialog;
   pasteText.addEventListener("keydown", e => {
     // Enter or Ctrl+Enter pastes (as the paste window); Shift+Enter inserts a new line.
-    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); confirmPaste(); }
+    // Not a held-down Enter, nor one straight after the dialog opened (S-4).
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); if (!e.repeat && inlineArmed()) confirmPaste(); }
     else if (e.key === "Escape" && !(e.isComposing || e.keyCode === 229)) { e.preventDefault(); closePasteDialog(); }
   });
   term.textarea.addEventListener("paste", e => {
@@ -568,9 +636,36 @@ async function bootTerminalWindow() {
   // 記録停止中 while the log is stopped ("" while not connected: the pill
   // then says what the connection is doing).
   let stateBase = "";
+  // logFailed: a write to the log failed, and nothing after it is recorded
+  // (term:log-failed, review 2026-12-04 A-16); the session's close says so
+  // and the next session starts over (logSavedLine).
+  let logFailed = false;
   function renderState() {
     if (!stateBase) return;
-    stateEl.textContent = stateBase + (logging ? "" : t("（記録停止中）"));
+    stateEl.textContent = stateBase + (logFailed ? t("（ログ記録失敗）") : logging ? "" : t("（記録停止中）"));
+  }
+  rt().EventsOn("term:log-failed", msg => {
+    if (logFailed) return;
+    logFailed = true;
+    renderState();
+    flashNote(t("ログを書けません。以後は記録されません") + (msg ? ": " + msg : ""), 15000, "err");
+    logNoteOn = true;
+  });
+  // A new connection starts (再接続, the host key allowed, the login again
+  // on the jump host's shell): the last session's log failure is not
+  // shown over it — its [ログ保存] line in the terminal already said so
+  // (review 2026-12-04 2nd B). logNoteOn: the note up now is that one.
+  let logNoteOn = false;
+  function clearLogFailed() {
+    logFailed = false;
+    if (logNoteOn) { clearTimeout(copiedTimer); copiedEl.classList.add("hidden"); logNoteOn = false; }
+  }
+  // The [ログ保存] line at a close: a log that stopped part way says so.
+  function logSavedLine(p) {
+    if (logFailed) {
+      term.write("\x1b[31m" + (p ? t("[ログ保存（書き込み失敗のため途中まで）] ") + p : t("[ログを保存できませんでした]")) + "\x1b[0m\r\n");
+    } else if (p) term.write("\x1b[36m" + t("[ログ保存] ") + p + "\x1b[0m\r\n");
+    logFailed = false;
   }
   function renderLogBtn() {
     logBtn.textContent = logging ? t("ログ停止") : t("ログ開始");
@@ -598,6 +693,7 @@ async function bootTerminalWindow() {
   const copiedEl = document.getElementById("tw-copied");
   // kind "err": red, and long enough to be read.
   function flashNote(text, ms, kind) {
+    logNoteOn = false;
     copiedEl.textContent = text;
     copiedEl.className = "pill " + (kind || "ok");
     clearTimeout(copiedTimer);
@@ -679,6 +775,7 @@ async function bootTerminalWindow() {
     // follows, or it read ログ開始 after a reconnect while the log was on.
     // A login continued by hand (ev.takeover) reads 手動 like a manual one.
     stateBase = (ev.manual || ev.takeover) ? t("接続済み（手動）") : t("接続済み");
+    jumpShown = null;
     logging = true; renderLogBtn();
     stateEl.className = "pill ok";
     reconnectBtn.classList.add("hidden");
@@ -761,6 +858,7 @@ async function bootTerminalWindow() {
   document.getElementById("tw-hk-ok").onclick = () => {
     hideHk();
     setHkAsk(false);
+    clearLogFailed();
     reconnectBtn.classList.add("hidden");
     closed = false; connecting = true; typedHint = false; switchHint = false;
     stateBase = ""; stateEl.textContent = t("接続中…"); stateEl.className = "pill run";
@@ -793,8 +891,10 @@ async function bootTerminalWindow() {
   const hideDraftBar = () => { if (!draftBar.classList.contains("hidden")) { draftBar.classList.add("hidden"); doFit(); } };
   function showDraftBar(n, msg) {
     document.getElementById("tw-draft-msg").textContent = msg || t("ロック前に準備していた貼り付け内容があります（{n} 行）", { n });
+    // The keyboard stays on the terminal: with it on 再表示, the Enter that
+    // unlocked and one more reopened the confirmation and pasted the text
+    // from before the lock (review 2026-12-04 A-13).
     draftBar.classList.remove("hidden"); doFit();
-    setTimeout(() => document.getElementById("tw-draft-show").focus(), 30);
   }
   // A paste confirmed with no session to send it on (closed, or still
   // logging in) is kept the same way.
@@ -833,10 +933,15 @@ async function bootTerminalWindow() {
   // Enter still goes to the jump host (the line is live).
   // A console (serial, a console server's port) is the same: the device
   // logging out leaves the port open on its login prompt (ev.login).
+  // What the pill, the title and 再接続 said before (jumpShown), for
+  // term:jump-left: the user logged in again by hand or went on to another
+  // host, and the output rests there (review 2026-12-04 A-3).
+  let jumpShown = null;
   rt().EventsOn("term:jump-back", ev => {
     if (closed || connecting) return;
     const login = !!(ev && ev.login);
     const st = login ? t("ログイン画面に戻りました") : t("踏み台に戻りました");
+    if (!jumpShown) jumpShown = { base: stateBase, cls: stateEl.className, tip: reconnectBtn.dataset.tip, btn: !reconnectBtn.classList.contains("hidden") };
     stateBase = st;
     stateEl.className = "pill warn";
     renderState();
@@ -846,11 +951,23 @@ async function bootTerminalWindow() {
       ? t("機器がログアウトし、ログイン画面に戻っています。押すと、つなぎ直して自動でログインします")
       : t("機器のセッションが終わり、踏み台に戻っています。押すと、つなぎ直して機器まで自動でログインします");
   });
+  rt().EventsOn("term:jump-left", () => {
+    const was = jumpShown;
+    jumpShown = null;
+    if (!was || closed || connecting) return;
+    stateBase = was.base;
+    stateEl.className = was.cls;
+    renderState();
+    setOSTitle("", "", "");
+    reconnectBtn.dataset.tip = was.tip || "";
+    reconnectBtn.classList.toggle("hidden", !was.btn);
+  });
   rt().EventsOn("term:closed", ev => {
     // Closed to be opened again at once (再接続 on the jump host's shell):
     // the window stays at 接続中… for the login that follows.
     if (ev.again) {
-      if (ev.logPath) term.write("\x1b[36m" + t("[ログ保存] ") + ev.logPath + "\x1b[0m\r\n");
+      logSavedLine(ev.logPath);
+      clearLogFailed();
       return;
     }
     closed = true;
@@ -879,7 +996,7 @@ async function bootTerminalWindow() {
     }
     if (ev.error) term.write("\r\n\x1b[31m" + t("[接続エラー] ") + terr(ev.error) + "\x1b[0m\r\n");
     else term.write("\r\n\x1b[33m" + t("[切断されました]") + "\x1b[0m\r\n");
-    if (ev.logPath) term.write("\x1b[36m" + t("[ログ保存] ") + ev.logPath + "\x1b[0m\r\n");
+    logSavedLine(ev.logPath);
     // A wrong master password typed in this window: ask again (the window
     // used to be dead — nothing to press but ×).
     if (isMasterPw && pwPrompt) pwPrompt(terr(ev.error || ""));
@@ -911,6 +1028,7 @@ async function bootTerminalWindow() {
   function reconnect() {
     if (hkAsk) { showHk(); return; } // the host-key question again (see dismissHk)
     reconnecting = true;
+    clearLogFailed();
     reconnectBtn.classList.add("hidden");
     closed = false; connecting = true; typedHint = false; switchHint = false;
     stateBase = ""; stateEl.textContent = t("接続中…"); stateEl.className = "pill run";

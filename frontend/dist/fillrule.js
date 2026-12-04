@@ -600,15 +600,21 @@ function frWireEdit(root) {
   root.onkeydown = e => { if (FR.view === "edit" && e.key === "Enter" && e.ctrlKey) { e.preventDefault(); frSave(); } };
 }
 
+// One save at a time (review 2026-12-04 B): a second press (or Ctrl+Enter)
+// while the first was still saving saved a new rule twice.
+let frSaving = false;
 async function frSave() {
+  if (frSaving) return;
   const r = frRuleOut();
   if (!r.name.trim()) { toast(t("ルール名を入力してください"), "err"); return; }
+  frSaving = true;
   try {
     await App().SaveFillRule(r);
     await refreshInventory();
     frLeave();
     toast(t("保存しました"), "ok");
   } catch (e) { toast(t("保存失敗") + ": " + terr(e), "err"); }
+  finally { frSaving = false; }
 }
 
 // ---- reading a list with a rule: links it to a set ----
@@ -920,17 +926,20 @@ function fillNoneDialog(skipped) {
 // runFillCheck is startRun's step for a run with fill-in sets: the values
 // each device gets, those it cannot be given left out. Resolves the names
 // to run, or null (stopped).
-async function runFillCheck(targets, scope, extra) {
+// base: startRun's request (review 2026-12-04 B) — the toolbar as it was at
+// ▶, not as it is once PreviewFill or the question returns.
+async function runFillCheck(targets, scope, extra, base) {
+  const req0 = base ? { ...base, names: targets } : runRequest(targets, false);
   let p;
-  try { p = await App().PreviewFill(runRequest(targets, false)); }
+  try { p = await App().PreviewFill(req0); }
   catch (e) { toast(t("変数を確認できませんでした") + ": " + terr(e), "err"); return null; }
   runFillPreview = {};
   (p.devices || []).forEach(fd => { runFillPreview[fd.device] = fd; });
   const okNames = [], skipped = [];
   targets.forEach(n => { const fd = runFillPreview[n]; if (fd && fd.fill && fd.error) skipped.push({ name: n, why: fd.error }); else okNames.push(n); });
   if (!okNames.length) { fillNoneDialog(skipped); return null; }
-  const req = runRequest(okNames, false);
+  const req = { ...req0, names: okNames };
   const warnings = await App().CheckDangerousCommands(req).catch(() => []);
-  if (!(await fillConfirm(okNames, skipped, warnings, scope, runStage, extra(req, okNames)))) return null;
+  if (!(await fillConfirm(okNames, skipped, warnings, scope, req.stage, extra(req, okNames)))) return null;
   return okNames;
 }

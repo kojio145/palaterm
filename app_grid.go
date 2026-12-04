@@ -102,12 +102,14 @@ func (a *App) DiscardGridDraft(scope string) error {
 		return errVaultLocked
 	}
 	_, had := a.inv.GridDrafts[scope]
+	if !had {
+		a.mu.Unlock()
+		return nil
+	}
+	snap := a.snapshotLocked() // a failed save keeps the draft (review 2026-12-04 B)
 	delete(a.inv.GridDrafts, scope)
 	a.mu.Unlock()
-	if had {
-		return a.persist()
-	}
-	return nil
+	return a.persistOr(snap, nil)
 }
 
 // renameGridDrafts follows a group rename: the group's draft moves to the

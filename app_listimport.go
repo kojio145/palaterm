@@ -77,6 +77,8 @@ func (a *App) SaveImportRule(r model.ImportRule) (string, error) {
 		a.mu.Unlock()
 		return "", fmt.Errorf("同じ名前のルール「%s」があります", r.Name)
 	}
+	// A failed save puts the rules back (review 2026-12-04 B).
+	snap := a.snapshotLocked()
 	if i := a.ruleIndex(r.ID); r.ID != "" && i >= 0 {
 		r.LastUsed = a.inv.ImportRules[i].LastUsed
 		r.LastGroup = a.inv.ImportRules[i].LastGroup
@@ -86,7 +88,7 @@ func (a *App) SaveImportRule(r model.ImportRule) (string, error) {
 		a.inv.ImportRules = append(a.inv.ImportRules, r)
 	}
 	a.mu.Unlock()
-	return r.ID, a.persist()
+	return r.ID, a.persistOr(snap, nil)
 }
 
 // ReorderImportRules puts the rules in the order of their IDs (the list's
@@ -97,9 +99,10 @@ func (a *App) ReorderImportRules(order []string) error {
 		a.mu.Unlock()
 		return errVaultLocked
 	}
+	snap := a.snapshotLocked() // a failed save puts the order back (review 2026-12-04 B)
 	reorderSlots(a.inv.ImportRules, func(r model.ImportRule) string { return r.ID }, order)
 	a.mu.Unlock()
-	return a.persist()
+	return a.persistOr(snap, nil)
 }
 
 // DeleteImportRule removes a rule.
@@ -114,9 +117,10 @@ func (a *App) DeleteImportRule(id string) error {
 		a.mu.Unlock()
 		return fmt.Errorf("ルールが見つかりません")
 	}
+	snap := a.snapshotLocked() // a failed save puts it back (review 2026-12-04 B)
 	a.inv.ImportRules = append(a.inv.ImportRules[:i], a.inv.ImportRules[i+1:]...)
 	a.mu.Unlock()
-	return a.persist()
+	return a.persistOr(snap, nil)
 }
 
 // uniqueRuleName is name, or name (2), (3)… when a rule already has it.
@@ -189,9 +193,13 @@ func (a *App) ImportImportRuleFile() (string, error) {
 	}
 	r.ID = model.NewDeviceID()
 	r.Name = a.uniqueRuleName(r.Name)
+	snap := a.snapshotLocked() // a failed save takes it out again (review 2026-12-04 B)
 	a.inv.ImportRules = append(a.inv.ImportRules, r)
 	a.mu.Unlock()
-	return r.ID, a.persist()
+	if err := a.persistOr(snap, nil); err != nil {
+		return "", err
+	}
+	return r.ID, nil
 }
 
 // maxRuleFile is as big as a rule file can be; a rule is a few KB.

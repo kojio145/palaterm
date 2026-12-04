@@ -79,6 +79,67 @@ type SchedLogEntry struct {
 	// Missing: the devices the schedule names that were not found in its
 	// group at this round (left out; also said in Message).
 	Missing []string `json:"missing,omitempty"`
+	// LoginOnly: the devices that logged in and sent nothing, having no
+	// command set (none assigned, or the one named is gone) — counted as
+	// OK as before, said in Message and marked in the list
+	// (review 2026-12-04 A-5).
+	LoginOnly []string `json:"loginOnly,omitempty"`
+}
+
+// schedEditedSkipMsg is the 実行記録's word for a firing of a schedule that
+// was edited while it waited its turn (review 2026-12-04 B).
+const schedEditedSkipMsg = "予約が編集されたため、待機していたこの回は実行しませんでした"
+
+// schedLoginOnly is the note of a device that logged in and ran nothing in
+// a 予約 round because the set it names no longer exists (the runner's
+// warning), "" otherwise. A device with no set assigned at all is left as
+// it always was: a round that only logs in (a reachability check) must not
+// start showing a mark and a notice on every run. d is the device as the
+// round ran it. (review 2026-12-04 A-5)
+func schedLoginOnly(r runpkg.DeviceResult, d *model.Device) string {
+	if !r.Success || d == nil {
+		return ""
+	}
+	for _, w := range r.Warnings {
+		if strings.HasPrefix(w, "コマンドセット「") && strings.HasSuffix(w, "が見つからないためログインのみ") {
+			return w
+		}
+	}
+	return ""
+}
+
+// schedLoginTold is what schedTellLoginOnly last told of one schedule.
+type schedLoginTold struct {
+	devices string // the devices, sorted and joined
+	at      time.Time
+}
+
+// schedTellLoginOnly reports whether a round's devices that only logged in
+// are told on screen (sched:done's toast) and in the tray. A round of a
+// schedule that is not a repeat in progress (once, daily, weekly, a
+// repeat's last round) tells them as before. A repeat's round tells them the
+// first time, when the devices change and once per schedNoteQuiet after —
+// not every round of a 10-second repeat; a round without any forgets, so
+// they are told again when they come back. (review 2026-12-04 B)
+func (a *App) schedTellLoginOnly(id string, devices []string, repeating bool, now time.Time) bool {
+	s := &a.sched
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(devices) == 0 {
+		delete(s.loginTold, id)
+		return false
+	}
+	key := strings.Join(slices.Sorted(slices.Values(devices)), "\x00")
+	if repeating {
+		if last, ok := s.loginTold[id]; ok && last.devices == key && now.Sub(last.at) < schedNoteQuiet {
+			return false
+		}
+	}
+	if s.loginTold == nil {
+		s.loginTold = map[string]schedLoginTold{}
+	}
+	s.loginTold[id] = schedLoginTold{devices: key, at: now}
+	return true
 }
 
 // SchedLogFile is one device's log of a 予約 round.
@@ -137,6 +198,9 @@ type schedState struct {
 	// screen and in the tray (a 10-second repeat failing every round would
 	// otherwise pop up every 10 seconds).
 	noted map[string]time.Time
+	// loginTold: per repeating schedule ID, the devices that only logged in
+	// as last told on screen and in the tray, and when (schedTellLoginOnly).
+	loginTold map[string]schedLoginTold
 	// log is the 実行記録 file in memory (under logMu; read once, then
 	// appended to): a line a second must not re-read and re-parse the file.
 	log       []SchedLogEntry
@@ -297,6 +361,7 @@ func (a *App) resetSchedFiles() {
 	s.checked, s.saved, s.savedOn, s.stateDirty = map[string]time.Time{}, nil, 0, false
 	s.stateLoaded = true // nothing to read any more
 	s.queue, s.skips, s.noted, s.fileErr = nil, nil, nil, nil
+	s.loginTold = nil
 	s.mu.Unlock()
 	s.logMu.Lock()
 	defer s.logMu.Unlock()
@@ -869,10 +934,7 @@ func (a *App) schedTick(now time.Time) {
 	// wake-up timer for the one after.
 	next := schedule.NextOf(list, now)
 	hold := busy || (!next.IsZero() && (next.Sub(now) <= schedAwakeBefore || a.schedKeepAwake()))
-	wakeAt := time.Time{}
-	if !next.IsZero() {
-		wakeAt = next.Add(-schedWakeLead)
-	}
+	wakeAt := schedWakeAt(next, now)
 	a.schedHold(hold, wakeAt)
 	st := armWake(wakeAt)
 	s.mu.Lock()
@@ -880,6 +942,21 @@ func (a *App) schedTick(now time.Time) {
 	running, done, total := s.runName, s.runDone, s.runTotal
 	s.mu.Unlock()
 	trayTip(a.trayStatusText(list, now, running, done, total, locked))
+}
+
+// schedWakeAt is when to wake the PC for the firing at next (zero: none):
+// schedWakeLead before it — or, that moment already passed (the PC put to
+// sleep in the last schedWakeLead), the firing itself. A wake-up timer set
+// in the past comes due at once, while the PC is still awake, and would
+// not have woken it for the firing (review 2026-12-04 B).
+func schedWakeAt(next, now time.Time) time.Time {
+	if next.IsZero() {
+		return time.Time{}
+	}
+	if at := next.Add(-schedWakeLead); at.After(now) {
+		return at
+	}
+	return next
 }
 
 // schedHold takes or releases the keep-awake and notes the wake-up time
@@ -926,6 +1003,11 @@ func (a *App) schedPlan(now time.Time, list []schedule.Schedule, have bool) (sav
 			}
 			dirty = true
 		}
+		// The firings after from are worked out in now's zone: a last look
+		// read back from the file carries the offset it was written with,
+		// and after a time zone change the first daily / weekly firing was
+		// computed on the old zone's clock (review 2026-12-04 B).
+		from = from.In(now.Location())
 		if ok && now.Before(from) {
 			// The clock was set back (time sync, a zone put right): the
 			// firings up to from were handled already, and running them again
@@ -1092,6 +1174,20 @@ func (a *App) schedStartNext(now time.Time) {
 	}
 }
 
+// schedQueued reports whether job is still in the queue (the caller holds
+// a.mu; s.mu is taken here, after it).
+func (a *App) schedQueued(job schedJob) bool {
+	s := &a.sched
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, j := range s.queue {
+		if j.sc.ID == job.sc.ID && j.due.Equal(job.due) && j.manual == job.manual {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) schedPop(job schedJob) {
 	s := &a.sched
 	s.mu.Lock()
@@ -1176,10 +1272,42 @@ func changeCommandsErr(snap *model.Inventory) error {
 	return changeCmdError{fmt.Sprintf("設定を変更するコマンドを含むため予約では実行できません（%s）", strings.Join(parts, "、"))}
 }
 
+// schedAddPendingPins adds to a locked round's snapshot the host keys an
+// earlier round pinned while the vault was locked (a.pendingPins, folded
+// into the vault only at the unlock): without them a device first reached
+// by a locked round looked new to every later locked round, and a replaced
+// key was taken as a first sight instead of stopping the login. Only the
+// addresses the snapshot has no key for: a pin of the vault's own stays
+// what is checked (the unlock folds pendingPins in the same way, and they
+// are only ever first sights). The caller holds a.mu.
+// (review 2026-12-04 A-4)
+func schedAddPendingPins(snap *model.Inventory, pins map[string]string) {
+	if len(pins) == 0 {
+		return
+	}
+	if snap.KnownHostKeys == nil {
+		snap.KnownHostKeys = map[string]string{}
+	}
+	for addr, fp := range pins {
+		if _, ok := snap.KnownHostKeys[addr]; !ok {
+			snap.KnownHostKeys[addr] = fp
+		}
+	}
+}
+
 // startScheduled claims the batch slot for job and runs it in the
 // background; errBatchBusy when another batch holds the slot.
 func (a *App) startScheduled(job schedJob) error {
 	a.mu.Lock()
+	// Still waiting in the queue, looked at under a.mu (the order SaveSchedule
+	// takes a.mu, then s.mu, to drop it): schedStartNext copied the job out
+	// of the queue before waiting here for a.mu, and an edit saved meanwhile
+	// (its vault write takes a while under a.mu) dropped it and recorded it as
+	// skipped — it used to run all the same, as edited (review 2026-12-04 B).
+	if !a.schedQueued(job) {
+		a.mu.Unlock()
+		return errSchedGone
+	}
 	if a.runActive {
 		a.mu.Unlock()
 		return errBatchBusy
@@ -1215,6 +1343,9 @@ func (a *App) startScheduled(job schedJob) error {
 		a.mu.Unlock()
 		return err
 	}
+	if a.inv == nil {
+		schedAddPendingPins(snap, a.pendingPins)
+	}
 	if err := changeCommandsErr(snap); err != nil {
 		a.mu.Unlock()
 		return err
@@ -1231,9 +1362,15 @@ func (a *App) startScheduled(job schedJob) error {
 		}
 	}
 	settings := base.Settings
+	// The schedules that exist, for schedRunDir to drop the folder records
+	// of deleted ones — known only from the vault: the locked copy holds
+	// the enabled schedules alone, and a stopped one's record would have
+	// gone with it (nil: nothing is dropped; review 2026-12-04 B).
 	var ids []string
-	for _, sc := range base.Schedules {
-		ids = append(ids, sc.ID)
+	if a.inv != nil {
+		for _, sc := range base.Schedules {
+			ids = append(ids, sc.ID)
+		}
 	}
 	ctx, cancel := a.beginRunLocked(job.sc.Name)
 	// Marked running under the same lock that claimed the batch: a 止める
@@ -1279,7 +1416,16 @@ func (a *App) startScheduled(job schedJob) error {
 		for i := range snap.Devices {
 			byName[snap.Devices[i].Name] = &snap.Devices[i]
 		}
+		var loginOnly []string
 		for _, r := range done.Results {
+			// Logged in and sent nothing (no set): still an OK, but said
+			// with the device's log and in the round's line, so a schedule
+			// whose set was lost does not look fine round after round
+			// (review 2026-12-04 A-5).
+			note := schedLoginOnly(r, byName[r.Device])
+			if note != "" {
+				loginOnly = append(loginOnly, r.Device)
+			}
 			if r.LogPath != "" {
 				// The result goes with the log: a week later the failed
 				// device of one round is found in the 実行記録, not by
@@ -1288,6 +1434,9 @@ func (a *App) startScheduled(job schedJob) error {
 				msg := r.Error
 				if d := byName[r.Device]; d != nil && msg != "" {
 					msg = runpkg.RedactSecrets(msg, d)
+				}
+				if msg == "" {
+					msg = note
 				}
 				logs = append(logs, SchedLogFile{Device: r.Device, Path: r.LogPath, OK: &res, Error: msg})
 			}
@@ -1316,6 +1465,13 @@ func (a *App) startScheduled(job schedJob) error {
 		if done.Error != "" {
 			e.Kind, e.Message = "error", done.Error
 		}
+		if len(loginOnly) > 0 {
+			if e.Message != "" {
+				e.Message += "。"
+			}
+			e.Message += "コマンドセットが無いためログインのみの機器: " + strings.Join(loginOnly, ", ")
+			e.LoginOnly = loginOnly
+		}
 		// The named devices no longer in the group were left out: said, not
 		// dropped silently.
 		if len(missing) > 0 {
@@ -1328,6 +1484,11 @@ func (a *App) startScheduled(job schedJob) error {
 		a.schedLog(e)
 		a.schedFlushSkips(job.sc.ID, job.sc.Name)
 		a.emitSched()
+		// The devices that only logged in, told on screen and in the tray for
+		// a repeat only when first seen, when they change and once per
+		// schedNoteQuiet — not every 10 seconds (the 実行記録 line and the
+		// list's mark still say it every round; review 2026-12-04 B).
+		tellLogin := a.schedTellLoginOnly(job.sc.ID, loginOnly, e.Repeat && !e.Last, time.Now())
 		// Locked: the page (its lock screen) and the balloon get the counts,
 		// not the schedule's name, the devices left out or the paths.
 		locked := a.locked()
@@ -1336,15 +1497,25 @@ func (a *App) startScheduled(job schedJob) error {
 			if locked {
 				ev = schedPublic(e)
 			}
+			// A repeat's round with nothing else to tell is not toasted for a
+			// list already told (the page toasts such a round only for it).
+			if !tellLogin && failed == 0 {
+				ev.LoginOnly = nil
+			}
 			runtime.EventsEmit(a.ctx, "sched:done", ev)
 		}
 		// From the tray, a balloon — but a repeat every 10 seconds must not
 		// pop one up every 10 seconds: only a failure, or its last round.
 		// The counts only, locked or not (the balloon stays in Windows'
 		// notification history after a lock): the name is in the 実行記録.
-		if a.windowHidden() && (!e.Repeat || e.Last || failed > 0) {
-			trayBalloon(winWord("予約の一括実行が終わりました", "Scheduled run finished"),
-				fmt.Sprintf(winWord("成功 %d・失敗 %d", "%d ok, %d failed"), ok, failed))
+		// Devices that only logged in are told like a failure (review
+		// 2026-12-04 A-5).
+		if a.windowHidden() && (!e.Repeat || e.Last || failed > 0 || tellLogin) {
+			text := fmt.Sprintf(winWord("成功 %d・失敗 %d", "%d ok, %d failed"), ok, failed)
+			if len(loginOnly) > 0 {
+				text += fmt.Sprintf(winWord("（うちログインのみ %d）", " (%d only logged in)"), len(loginOnly))
+			}
+			trayBalloon(winWord("予約の一括実行が終わりました", "Scheduled run finished"), text)
 		}
 	}()
 	return nil
@@ -1399,7 +1570,7 @@ func schedLogStage(dir, stage string) string {
 // the made-up names are long, and the history row names the schedule). A new folder is made
 // when the old one is gone (deleted by hand), sits outside the log folder
 // now set, or was made for another group. ids are the schedules that exist:
-// the records of deleted ones are dropped.
+// the records of deleted ones are dropped (nil: not known, none dropped).
 func (a *App) schedRunDir(sc schedule.Schedule, s model.Settings, ids []string) string {
 	a.sched.logMu.Lock()
 	defer a.sched.logMu.Unlock()
@@ -1413,7 +1584,7 @@ func (a *App) schedRunDir(sc schedule.Schedule, s model.Settings, ids []string) 
 	}
 	dir := logstore.ClaimRunDir(s.LogDir, s.LogDirTemplate, sc.Group, logstore.StageSchedule, s.StageTokens(), time.Now())
 	for id := range recs {
-		if !slices.Contains(ids, id) {
+		if ids != nil && !slices.Contains(ids, id) { // nil: not known (locked)
 			delete(recs, id)
 		}
 	}
@@ -1456,7 +1627,9 @@ func schedLastProblems(log []SchedLogEntry) map[string]*SchedLogEntry {
 			continue
 		}
 		seen[e.ScheduleID] = true
-		if schedProblem(e.Kind) || (e.Kind == "run" && (e.Failed > 0 || len(e.Missing) > 0)) {
+		// A round with devices that only logged in (no command set) is
+		// marked too (review 2026-12-04 A-5).
+		if schedProblem(e.Kind) || (e.Kind == "run" && (e.Failed > 0 || len(e.Missing) > 0 || len(e.LoginOnly) > 0)) {
 			c := *e
 			c.Logs = nil // the list only says what happened
 			out[e.ScheduleID] = &c
@@ -1617,8 +1790,31 @@ func (a *App) SaveSchedule(sc schedule.Schedule) (string, error) {
 	}
 	a.sched.checked[sc.ID] = time.Now().Round(0) // wall clock (see schedTick)
 	a.sched.stateDirty = true
+	// A firing of the old rule still waiting its turn (another batch
+	// running) is not run as edited at the old rule's time: dropped, and
+	// said. 今すぐ実行 stays queued — asked for by hand, it runs as edited,
+	// as before (review 2026-12-04 B).
+	var dropped []schedJob
+	if found {
+		q := a.sched.queue[:0]
+		for _, j := range a.sched.queue {
+			if j.sc.ID == sc.ID && !j.manual {
+				dropped = append(dropped, j)
+			} else {
+				q = append(q, j)
+			}
+		}
+		a.sched.queue = q
+	}
 	a.sched.mu.Unlock()
 	a.mu.Unlock()
+	for _, j := range dropped {
+		a.schedLog(SchedLogEntry{Due: j.due.Format(time.RFC3339), ScheduleID: j.sc.ID, Schedule: sc.Name, Kind: "skipped",
+			Message: schedEditedSkipMsg})
+	}
+	if len(dropped) > 0 {
+		a.emitSched()
+	}
 	a.schedKick()
 	return sc.ID, nil
 }

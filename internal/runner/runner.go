@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -362,6 +363,12 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 	if emit != nil {
 		emit(Event{Device: dev.Name, Phase: PhaseRunning, Message: setName(set), Done: 0, Total: total})
 	}
+	// atQuestion: the command that timed out left the device on a question
+	// taking free text (see atFreeQuestion).
+	atQuestion := false
+	// lastMark: where the output of the last command sent starts (-1: none
+	// sent), for the question check after a 中止.
+	lastMark := -1
 	if set != nil {
 		for i, cmd := range set.Commands {
 			if err := ctx.Err(); err != nil {
@@ -372,6 +379,7 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 				emit(Event{Device: dev.Name, Phase: PhaseRunning, Message: cmd.Text, Done: i, Total: total})
 			}
 			before := exp.Mark()
+			lastMark = before
 			if err := r.sendCommand(ctx, exp, prof, profile.Expand(cmd.Text, vars), cmd.Wait, cmdTimeout); err != nil {
 				res.Error = fmt.Sprintf("command %q: %v", cmd.Text, err)
 				// A timeout says nothing by itself; what the device was showing
@@ -383,6 +391,7 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 					if last := lastLine(exp.Since(before)); last != "" {
 						res.Error += fmt.Sprintf("（機器の最後の表示: %q。確認を求めているなら OSタイプ画面の「確認への自動応答」に登録、出力が長いだけなら設定の「コマンドタイムアウト」を延ばしてください）", RedactSecrets(last, dev))
 					}
+					atQuestion = atFreeQuestion(exp)
 				}
 				break
 			}
@@ -414,8 +423,38 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 		}
 	}
 
-	// Clean logout (best effort), then unwind each bastion layer.
-	r.disconnect(ctx, exp, prof, vars, typedHops(dev))
+	// Clean logout (best effort), then unwind each bastion layer. Left on a
+	// question taking free text, the logout's "exit" would be its answer (a
+	// file name, a new password): the question is cancelled first, and
+	// when it does not go, nothing is typed and the line is just closed
+	// (review 2026-12-04 B).
+	//
+	// A run stopped (中止) can leave the device on such a question as well:
+	// stopped while waiting on it, or in the pause after a command whose
+	// 待つ文字列 was the question itself (the answer being the next line).
+	// The output since that command tells, its tail being what the device
+	// is showing (the pending buffer may have been consumed by the wait).
+	// The Ctrl+C's wait for the prompt cannot use the stopped context, which
+	// would end it at once and leave the line closed with no logout at all
+	// (review 2026-12-04 final2 B).
+	qctx := ctx
+	if !atQuestion && ctx.Err() != nil && lastMark >= 0 && !exp.Closed() {
+		// Only when the output has stopped: a long show cut off at a ":"
+		// (an IPv6 address, a time) is still flowing, and is no question
+		// (review 2026-12-04 3rd B-3).
+		before := exp.Since(lastMark)
+		time.Sleep(questionSettle)
+		tail := exp.Since(lastMark)
+		atQuestion = tail == before && endsOnFreeQuestion(tail)
+		qctx = context.WithoutCancel(ctx)
+	}
+	if !atQuestion || r.cancelQuestion(qctx, exp, prof) {
+		r.disconnect(ctx, exp, prof, vars, typedHops(dev))
+	} else if isSerial(exp) {
+		// Closing a COM port logs nobody out: the console stays logged in,
+		// on the question, for whoever plugs in next. Said, not hidden.
+		res.Warnings = append(res.Warnings, SerialLeftAtQuestionMsg)
+	}
 
 	res.Transcript = resultTranscript(exp, live)
 	res.Success = res.Error == ""
@@ -620,6 +659,78 @@ func (r *Runner) disconnect(ctx context.Context, exp *expecter, prof profile.Pro
 			return // the far end is already gone; nothing left to unwind
 		}
 	}
+}
+
+// reChoiceQuestion is a question offering its answers ("[confirm]",
+// "[yes/no]", "(y/n)", "[y]"): "exit" typed there is refused or taken as
+// no, as it always was.
+var reChoiceQuestion = regexp.MustCompile(`(?i)\[confirm\]|[\[(][ \t]*y(es)?[ \t]*(/|,|or)[ \t]*no?[ \t]*[\])]|\[[yn]\]`)
+
+// atFreeQuestion reports that the output ends in a question that takes any
+// text ("Destination filename [startup-config]?", "New password:"), not a
+// choice (reChoiceQuestion): a word typed there is its answer.
+func atFreeQuestion(exp *expecter) bool {
+	return exp.Seen(reQuestionTail) && !reChoiceQuestion.MatchString(currentLine(exp.Pending()))
+}
+
+var reQuestionTailRe = regexp.MustCompile(reQuestionTail)
+
+// questionSettle is how long a stopped run looks for more output before
+// taking its tail as a question the device waits on.
+var questionSettle = 300 * time.Millisecond
+
+// endsOnFreeQuestion is atFreeQuestion for output already consumed: text
+// whose last line is a question taking free text.
+func endsOnFreeQuestion(text string) bool {
+	if len(text) > seenTail {
+		cut := len(text) - seenTail
+		for cut < len(text) && !utf8.RuneStart(text[cut]) {
+			cut++
+		}
+		text = text[cut:]
+	}
+	return reQuestionTailRe.MatchString(text) && !reChoiceQuestion.MatchString(currentLine(text))
+}
+
+// cancelQuestion sends Ctrl+C to a device left on a free-text question and
+// reports whether its prompt came back. No Enter is typed while waiting:
+// at a question still open, that would answer it.
+//
+// A serial console gets a second Ctrl+C and a longer wait: when it does not
+// come back, the line cannot be ended by closing it (isSerial), and the
+// console stays logged in on the question (review 2026-12-04 final2 B).
+func (r *Runner) cancelQuestion(ctx context.Context, exp *expecter, prof profile.Profile) bool {
+	tries, wait := 1, disconnectSettle
+	if isSerial(exp) {
+		tries, wait = 2, serialCancelSettle
+	}
+	for i := 0; i < tries; i++ {
+		if err := exp.SendRaw("\x03"); err != nil {
+			return false
+		}
+		switch exp.Expect(ctx, "(?:"+prof.Prompt+")"+tailPad, wait) {
+		case nil:
+			return true
+		case ErrExpectTimeout:
+		default:
+			return false // closed, or the context ended
+		}
+	}
+	return false
+}
+
+// serialCancelSettle is how long a serial console gets to show its prompt
+// after each Ctrl+C.
+var serialCancelSettle = 4 * time.Second
+
+// SerialLeftAtQuestionMsg is the warning of a serial console left on a
+// question Ctrl+C did not cancel: nothing was typed, and it stays logged in.
+const SerialLeftAtQuestionMsg = "質問の表示が Ctrl+C で戻らなかったため、ログアウトせずにシリアルを閉じました（コンソールはログインしたままです。次に使う前に確認してください）"
+
+// isSerial reports that the line is a serial console (it describes itself,
+// "COM3 @ 9600"): closing it ends no session on the device.
+func isSerial(exp *expecter) bool {
+	return exp.Transport() != ""
 }
 
 // Connect dials the device (through any jump-host chain), runs the OS profile
@@ -1726,7 +1837,11 @@ func SecretsOf(dev *model.Device) []string {
 // leaked prompt echo must not end up in a plaintext log file. Very short
 // passwords are left alone: masking e.g. every "a" would destroy the log.
 func RedactSecrets(text string, dev *model.Device) string {
-	for _, sec := range SecretsOf(dev) {
+	// Longest first: a short secret that is part of a longer one must not
+	// be replaced first and leave the longer one's tail in the text.
+	secs := SecretsOf(dev)
+	sort.SliceStable(secs, func(i, j int) bool { return len(secs[i]) > len(secs[j]) })
+	for _, sec := range secs {
 		if len(sec) >= 4 {
 			text = strings.ReplaceAll(text, sec, "****")
 		}

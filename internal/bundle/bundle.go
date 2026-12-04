@@ -26,6 +26,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -82,6 +83,9 @@ type Contents struct {
 	// MissingColumns are device columns the CSV did not have (an older
 	// file): those fields of an updated device reset to their defaults.
 	MissingColumns []string
+	// KeptColumns are csvio.KeptColumns the CSV did not have: an updated
+	// device keeps its own values of those (review 2026-12-04 A-8).
+	KeptColumns []string
 }
 
 // Select picks the devices of group (every device when group is ""), plus the
@@ -154,15 +158,18 @@ func SelectWith(inv *model.Inventory, group string, noBastionCreds, noDeviceCred
 // with the group's, and blanking them was the point of the row (a secret
 // that stays behind, unused, is one more copy of it). A jump hop takes over
 // only from the hop at the same position with the same host. Reports
-// whether anything was taken over.
-func keepCredentials(d *model.Device, cur model.Device) bool {
+// whether anything was taken over. groupKept: the file has no useGroupCreds
+// column, so d's is the device's own (keepMissing), which says nothing about
+// the row — its blank cells keep the device's credentials as any row's do
+// (review 2026-12-04 2nd B).
+func keepCredentials(d *model.Device, cur model.Device, groupKept bool) bool {
 	kept := false
 	fill := func(dst *string, src string) {
 		if *dst == "" && src != "" {
 			*dst, kept = src, true
 		}
 	}
-	if !d.UseGroupCreds {
+	if !d.UseGroupCreds || groupKept {
 		fill(&d.Username, cur.Username)
 		fill(&d.Password, cur.Password)
 		fill(&d.EnablePassword, cur.EnablePassword)
@@ -182,6 +189,60 @@ func keepCredentials(d *model.Device, cur model.Device) bool {
 	return kept
 }
 
+// keepMissing gives d the values cur has in the columns the file lacks
+// (keep, by csvio.KeptColumns key). Reports whether any was there to keep.
+func keepMissing(d *model.Device, cur model.Device, keep map[string]bool) bool {
+	if len(keep) == 0 {
+		return false
+	}
+	for k := range keep {
+		switch k {
+		case "site":
+			d.Site = cur.Site
+		case "role":
+			d.Role = cur.Role
+		case "host":
+			d.Host = cur.Host
+		case "conn":
+			d.Conn = cur.Conn
+		case "port":
+			d.Port = cur.Port
+			// The file changes the method (its conn column is there): the
+			// old method's default port (22 / 23, or none written) is not
+			// the new one's — the new method takes its own default. A port
+			// that is not the old method's default was chosen, and stays
+			// (review 2026-12-04 2nd B).
+			if !keep["conn"] && d.Conn != cur.Conn {
+				old := model.Device{Conn: cur.Conn}
+				if cur.Port == 0 || cur.Port == old.EffectivePort() {
+					d.Port = 0
+				}
+			}
+		case "serialPort":
+			d.SerialPort = cur.SerialPort
+		case "baud":
+			d.Baud = cur.Baud
+		case "osType":
+			d.OSType = cur.OSType
+		case "commandSet":
+			d.CommandSet = cur.CommandSet
+		case "enabled":
+			d.Enabled = cur.Enabled
+		case "useGroupCreds":
+			d.UseGroupCreds = cur.UseGroupCreds
+		case "authMethod":
+			d.AuthMethod = cur.AuthMethod
+		case "legacyAlgos":
+			d.LegacyAlgos = cur.LegacyAlgos
+		case "bastionMode":
+			d.BastionMode = cur.BastionMode
+		case "bastions":
+			d.Bastions = append([]model.Bastion(nil), cur.Bastions...)
+		}
+	}
+	return true
+}
+
 // movedTo describes how d's address differs from cur's ("192.0.2.10 →
 // 192.0.2.66"), or "" when it is the same place: the host (case aside),
 // the port, the connection method, and for serial the COM port.
@@ -196,10 +257,32 @@ func movedTo(d, cur model.Device) string {
 		return strings.TrimSpace(w)
 	}
 	if strings.EqualFold(d.Host, cur.Host) && d.EffectivePort() == cur.EffectivePort() && d.Conn == cur.Conn &&
-		(d.Conn != model.ConnSerial || strings.EqualFold(d.SerialPort, cur.SerialPort)) {
+		(d.Conn != model.ConnSerial || strings.EqualFold(d.SerialPort, cur.SerialPort)) &&
+		strings.EqualFold(route(d), route(cur)) {
 		return ""
 	}
-	return where(cur) + " → " + where(d)
+	return where(cur) + route(cur) + " → " + where(d) + route(d)
+}
+
+// route is the way to the device through jump hosts (" via mine > ssh
+// jump1:22 (tunnel)"), "" when it is reached directly: a kept password
+// would go through other jump hosts as well (review 2026-12-04 A-9).
+func route(x model.Device) string {
+	var hops []string
+	if x.UseMyBastion {
+		hops = append(hops, "mine")
+	}
+	for _, b := range x.ActiveBastions() {
+		hops = append(hops, fmt.Sprintf("%s %s:%d", b.Method, b.Host, b.EffectivePort()))
+	}
+	if len(hops) == 0 {
+		return ""
+	}
+	r := " via " + strings.Join(hops, " > ")
+	if x.BastionMode == model.BastionViaTunnel {
+		r += " (tunnel)"
+	}
+	return r
 }
 
 // FileNameSafe turns s into one plain file (or folder) name: the characters
@@ -295,13 +378,77 @@ const directive = "# palaterm: "
 // 1 second each), so the legacy Show_Command_Pattern .list files load as-is.
 // The "# palaterm: " comment lines (see directive) set PauseOff and the next
 // command's Wait. The returned set has no name; the caller gives it one.
+// A line that could be either (AmbiguousLine) is read as its default says;
+// ParseCommandSetWith lets the caller choose.
 func ParseCommandSet(data string) (model.CommandSet, error) {
+	set, _, err := ParseCommandSetWith(data, nil)
+	return set, err
+}
+
+// parseBundleSet reads a command set file inside a bundle the way v1.10.10
+// read it: the last two numbers of a line are always its pauses. A bundle
+// is PalaTerm's own export, and its import has no screen to ask about an
+// ambiguous line, so a pause pair must never be sent as part of a command
+// (review 2026-12-04 3rd, data A-1: "…vlan 10,3,3" among a hand-added
+// line or without the BOM was read as one command).
+func parseBundleSet(data string) (model.CommandSet, error) {
+	set, amb, err := ParseCommandSetWith(data, nil)
+	if err != nil || len(amb) == 0 {
+		return set, err
+	}
+	asPause := make(map[int]bool, len(amb))
+	for _, a := range amb {
+		asPause[a.Line] = true
+	}
+	set, _, err = ParseCommandSetWith(data, asPause)
+	return set, err
+}
+
+// AmbiguousLine is a command line whose last two numbers may be its pauses
+// or part of the command: "switchport trunk allowed vlan 10,20,30" is
+// "…vlan 10" with waits of 20 and 30 seconds, or the VLAN list itself
+// (review 2026-12-04 2nd A-2). Line is the file's line number (1-based).
+type AmbiguousLine struct {
+	Line      int    `json:"line"`
+	AsPause   string `json:"asPause"`   // the command when the numbers are its pauses
+	PauseSec  int    `json:"pauseSec"`  // those pauses
+	SerialSec int    `json:"serialSec"` //
+	AsText    string `json:"asText"`    // the command when they are part of it
+	Default   bool   `json:"default"`   // true: read as pauses unless told otherwise
+}
+
+// reNumberEnd: a command ending in a number that a list could go on from
+// ("…vlan 10", "…vlan 1-9", "…vlan 10,20"); "ping 192.0.2.1" is not one.
+var reNumberEnd = regexp.MustCompile(`(^|[\s,\-])\d+$`)
+
+// ParseCommandSetWith is ParseCommandSet reporting the ambiguous lines.
+// pauseLines, when not nil, says how each ambiguous line is read (true:
+// the numbers are its pauses; a line missing from it is read as part of
+// the command). With nil each takes its Default.
+//
+// The rule is v1.10.10's: the last two whole numbers are the pauses. A line
+// is ambiguous only when that leaves a command ending in a number and its
+// pauses differ from the ones the file's other lines use (the common pair:
+// what PalaTerm writes is that pair on every line, so its own files never
+// ask; "terminal length 0,1,1" among 1,1 lines does not either). Default:
+// pauses in a file PalaTerm wrote (BOM, every line with pauses — the
+// round trip), part of the command in one written by hand (nothing a
+// device is sent is cut off).
+func ParseCommandSetWith(data string, pauseLines map[int]bool) (model.CommandSet, []AmbiguousLine, error) {
 	var set model.CommandSet
 	var cmds []model.Command
+	type cmdLine struct {
+		line, wait string
+		no         int
+		explicit   bool // a cmd= line: its last two numbers are its pauses
+	}
+	var lines []cmdLine
 	wait := ""
+	bom := strings.HasPrefix(data, csvio.BOM)
 	data = strings.TrimPrefix(data, csvio.BOM)
-	for _, line := range strings.Split(data, "\n") {
+	for i, line := range strings.Split(data, "\n") {
 		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+		isCmd := false
 		if d, ok := strings.CutPrefix(line, strings.TrimSpace(directive)); ok {
 			d = strings.TrimSpace(d)
 			switch {
@@ -310,12 +457,17 @@ func ParseCommandSet(data string) (model.CommandSet, error) {
 			case strings.HasPrefix(d, "wait="):
 				wait = strings.TrimSpace(strings.TrimPrefix(d, "wait="))
 			case strings.HasPrefix(d, "default="):
+				// Checked like the editor's own: a control character in
+				// its wait text or a negative pause drops it (the
+				// editor's standard then) (review 2026-12-04 B).
 				var w model.WaitDefault
-				if json.Unmarshal([]byte(strings.TrimPrefix(d, "default=")), &w) == nil {
+				if json.Unmarshal([]byte(strings.TrimPrefix(d, "default=")), &w) == nil &&
+					model.CheckCommandText(w.Wait) == nil && w.PauseSec >= 0 && w.SerialSec >= 0 {
 					set.Default = &w
 				}
 			case strings.HasPrefix(d, "cmd="):
 				line = strings.TrimPrefix(d, "cmd=")
+				isCmd = true
 			}
 			if !strings.HasPrefix(d, "cmd=") {
 				continue
@@ -323,29 +475,80 @@ func ParseCommandSet(data string) (model.CommandSet, error) {
 		} else if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		text, p1, p2 := line, 1, 1
-		if parts := strings.Split(line, ","); len(parts) >= 3 {
-			if n1, e1 := strconv.Atoi(strings.TrimSpace(parts[len(parts)-2])); e1 == nil {
-				if n2, e2 := strconv.Atoi(strings.TrimSpace(parts[len(parts)-1])); e2 == nil {
-					text = strings.TrimSpace(strings.Join(parts[:len(parts)-2], ","))
-					p1, p2 = n1, n2
+		lines = append(lines, cmdLine{line, wait, i + 1, isCmd})
+		wait = ""
+	}
+	// The common pair: the pauses most of the unambiguous lines have (a
+	// line without them has 1,1). Ties go to 1,1, then to the first seen.
+	type pair struct{ a, b int }
+	count := map[pair]int{}
+	var order []pair
+	allPaused := true
+	for _, l := range lines {
+		t, n1, n2, ok := splitPauses(l.line)
+		if !ok {
+			allPaused = false
+			n1, n2 = 1, 1
+		} else if reNumberEnd.MatchString(t) {
+			continue
+		}
+		p := pair{n1, n2}
+		if count[p] == 0 {
+			order = append(order, p)
+		}
+		count[p]++
+	}
+	common := pair{1, 1}
+	for _, p := range order {
+		if count[p] > count[common] {
+			common = p
+		}
+	}
+	byDefault := bom && allPaused
+	var amb []AmbiguousLine
+	for _, l := range lines {
+		text, p1, p2 := l.line, 1, 1
+		if t, n1, n2, ok := splitPauses(l.line); ok {
+			asPause := true
+			if !l.explicit && reNumberEnd.MatchString(t) && (pair{n1, n2}) != common {
+				amb = append(amb, AmbiguousLine{Line: l.no, AsPause: t, PauseSec: n1, SerialSec: n2, AsText: l.line, Default: byDefault})
+				asPause = byDefault
+				if pauseLines != nil {
+					asPause = pauseLines[l.no]
 				}
+			}
+			if asPause {
+				text, p1, p2 = t, n1, n2
 			}
 		}
 		if text == "" {
 			continue
 		}
-		cmds = append(cmds, model.Command{Text: text, PauseSec: p1, SerialSec: p2, Wait: wait})
-		wait = ""
+		cmds = append(cmds, model.Command{Text: text, PauseSec: p1, SerialSec: p2, Wait: l.wait})
 	}
 	if len(cmds) == 0 {
-		return set, fmt.Errorf("有効なコマンド行がありません")
+		return set, amb, fmt.Errorf("有効なコマンド行がありません")
 	}
 	if err := model.CheckCommands(cmds); err != nil {
-		return set, err
+		return set, amb, err
 	}
 	set.Commands = cmds
-	return set, nil
+	return set, amb, nil
+}
+
+// splitPauses splits "command,pause,pause" (the command may hold commas);
+// ok is false when the last two fields are not both whole numbers.
+func splitPauses(line string) (text string, p1, p2 int, ok bool) {
+	parts := strings.Split(line, ",")
+	if len(parts) < 3 {
+		return line, 1, 1, false
+	}
+	n1, e1 := strconv.Atoi(strings.TrimSpace(parts[len(parts)-2]))
+	n2, e2 := strconv.Atoi(strings.TrimSpace(parts[len(parts)-1]))
+	if e1 != nil || e2 != nil {
+		return line, 1, 1, false
+	}
+	return strings.TrimSpace(strings.Join(parts[:len(parts)-2], ",")), n1, n2, true
 }
 
 // WriteProfileJSON writes one profile to dir as <名前>.json and returns the
@@ -511,7 +714,7 @@ func Read(manifestPath string) (Contents, error) {
 		if err != nil {
 			return c, fmt.Errorf("機器CSVが読めません: %w", err)
 		}
-		if c.Devices, c.MissingColumns, err = csvio.ImportInfo(string(text)); err != nil {
+		if c.Devices, c.MissingColumns, c.KeptColumns, err = csvio.ImportKept(string(text)); err != nil {
 			return c, fmt.Errorf("機器CSV: %w", err)
 		}
 	}
@@ -524,7 +727,7 @@ func Read(manifestPath string) (Contents, error) {
 		if err != nil {
 			return c, fmt.Errorf("コマンドセット「%s」が読めません: %w", ref.Name, err)
 		}
-		set, err := ParseCommandSet(string(text))
+		set, err := parseBundleSet(string(text))
 		if err != nil {
 			return c, fmt.Errorf("コマンドセット「%s」: %w", ref.Name, err)
 		}
@@ -568,7 +771,7 @@ func ReadDevicesCSV(path string) (Contents, error) {
 func ReadDevicesCSVText(text, name string) (Contents, error) {
 	var c Contents
 	var err error
-	c.Devices, c.MissingColumns, err = csvio.ImportInfo(text)
+	c.Devices, c.MissingColumns, c.KeptColumns, err = csvio.ImportKept(text)
 	if err != nil {
 		return c, err
 	}
@@ -610,6 +813,11 @@ type Summary struct {
 	// how many existing devices the import resets them on.
 	MissingColumns      []string `json:"missingColumns"`
 	MissingColumnsReset int      `json:"missingColumnsReset"`
+	// MissingColumnsKept: the file's missing columns (csvio.KeptColumns)
+	// whose values the updated devices keep instead (review 2026-12-04 A-8);
+	// MissingColumnsKeptN counts those devices.
+	MissingColumnsKept  []string `json:"missingColumnsKept"`
+	MissingColumnsKeptN int      `json:"missingColumnsKeptN"`
 	// Rows left out: Invalid failed the device checks ("name: reason" — a
 	// bad address, a username with shell syntax behind a jump host, a key
 	// on a network share); Duplicate repeat a group + name already earlier
@@ -696,6 +904,11 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 	if s.MissingColumns == nil {
 		s.MissingColumns = []string{}
 	}
+	keepCol := map[string]bool{}
+	for _, k := range c.KeptColumns {
+		keepCol[k] = true
+	}
+	s.MissingColumnsKept = append([]string{}, c.KeptColumns...)
 
 	// Profiles first: they may rename keys the devices use.
 	keyMap := map[string]string{}
@@ -766,7 +979,8 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 		}
 		if i, ok := setByName[cs.Name]; ok {
 			if opt.OverwriteShared {
-				inv.CommandSets[i].Commands, inv.CommandSets[i].PauseOff = cs.Commands, cs.PauseOff
+				// Default (全行の待ち方) too: it was left as it was (review 2026-12-04 B).
+				inv.CommandSets[i].Commands, inv.CommandSets[i].PauseOff, inv.CommandSets[i].Default = cs.Commands, cs.PauseOff, cs.Default
 				s.SetsUpdated++
 			} else {
 				s.SetsSkipped++
@@ -843,11 +1057,17 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 		}
 		// Credentials the row leaves empty stay as the existing device has
 		// them (checked before Validate, which looks at the username).
-		credsKept := false
+		credsKept, osKept := false, false
 		var kept model.Device
 		if i, ok := devByKey[devKey(d)]; ok && !inFile[devKey(d)] {
+			osKept = keepCol["osType"]
 			kept = inv.Devices[i]
-			credsKept = keepCredentials(&d, kept)
+			// Columns the file does not have keep the device's values
+			// (review 2026-12-04 A-8), before the checks below see them.
+			if keepMissing(&d, kept, keepCol) {
+				s.MissingColumnsKeptN++
+			}
+			credsKept = keepCredentials(&d, kept, keepCol["useGroupCreds"])
 		}
 		if err := inv.ValidateIn(&d); err != nil {
 			s.Invalid = append(s.Invalid, label+": "+err.Error())
@@ -870,7 +1090,8 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 				s.CredsNewHost = append(s.CredsNewHost, label+": "+newHost)
 			}
 		}
-		if k, ok := keyMap[d.OSType]; ok {
+		// A kept OS type is this inventory's key already, not the file's.
+		if k, ok := keyMap[d.OSType]; ok && !osKept {
 			d.OSType = k
 		}
 		ensureGroup(d.Group)

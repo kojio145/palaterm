@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -40,6 +41,10 @@ type Stream struct {
 	err     error
 	paused  bool
 	closed  bool
+	// onFail hears of the first failed write, once (OnFail): from then on
+	// nothing more is recorded, and the window said 記録中 regardless
+	// (review 2026-12-04 A-16).
+	onFail func(error)
 }
 
 // idleFlush is how long the device must be quiet before the held tail is
@@ -59,6 +64,10 @@ func NewStream(path string, secrets []string) *Stream {
 			}
 		}
 	}
+	// Longest first: a short secret inside a long one ("lab1" in
+	// "lab1-enable") replaced first left the long one's tail in clear
+	// ("****-enable") (review 2026-12-04 2nd B).
+	sort.SliceStable(l.secrets, func(i, j int) bool { return len(l.secrets[i]) > len(l.secrets[j]) })
 	return l
 }
 
@@ -86,6 +95,18 @@ func (l *Stream) SetPaused(paused bool) (string, error) {
 		l.flushLocked(0)
 	}
 	return l.pathLocked(), l.err
+}
+
+// OnFail has fn called, on a goroutine of its own, the first time a write
+// to the log fails: nothing after that is recorded (review 2026-12-04
+// A-16). A failure before OnFail is told at once.
+func (l *Stream) OnFail(fn func(error)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.onFail = fn
+	if fn != nil && l.err != nil {
+		go fn(l.err)
+	}
 }
 
 // Paused reports whether recording is stopped.
@@ -230,6 +251,10 @@ func (l *Stream) flushLocked(keep int) {
 
 // fail records the first error and drops what was waiting to be written.
 func (l *Stream) fail(err error) {
+	first := l.err == nil
 	l.err = err
 	l.buf = nil
+	if first && l.onFail != nil {
+		go l.onFail(err) // l.mu is held here
+	}
 }

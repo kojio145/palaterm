@@ -238,6 +238,12 @@ type SetFill struct {
 	// Devices are the device names of the list, each with its rows (name →
 	// value), in the list's order.
 	Devices []FillDevice `json:"devices"`
+	// Group is the group whose devices the list's names matched best when
+	// it was read: the values are looked up by device name alone, and a
+	// device of another group with the same name is warned of (not
+	// stopped). "" for a list read before, or when no one group stood out
+	// (review 2026-12-04 A-10).
+	Group string `json:"group,omitempty"`
 }
 
 // FillDevice is one device of a linked list.

@@ -1125,8 +1125,42 @@ async function deviceVersionsDialog() {
 // 入力 (never sent from here).
 // The command lines of the dialog's text: comments ("!" / "#") and blank
 // lines dropped, indentation dropped (a device ignores it; a leading blank
-// would be typed to one that does not).
-function cmdLinesOf(text) { return text.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith("!") && !s.startsWith("#")); }
+// would be typed to one that does not). The text of a multi-line banner
+// ("banner motd ^C" … the line with the delimiter) is the banner's, not a
+// comment: its "#" / "!" lines and a closing "#" are kept — dropped, the
+// banner lost lines, and with "banner motd #" the closing line itself, so
+// every command after it went into the banner (review 2026-12-04 2nd B).
+const BANNER_HEAD_RE = /^banner\s+(motd|login|exec|incoming|slip-ppp|prompt-timeout)\s+(\S+)(.*)$/i;
+// The delimiter of a banner the line opens and does not close ("" for any
+// other line): as bannerBlock (difftree.go) reads it.
+function bannerOpenDelim(line) {
+  const m = BANNER_HEAD_RE.exec(line);
+  if (!m) return "";
+  let tok = m[2], rest = m[3], delim;
+  const c = tok.charCodeAt(0);
+  if (c >= 0x80) return "";
+  if (tok.length === 2 && tok[0] === "^") delim = tok;
+  else if (tok.length === 1) delim = tok;
+  else if (!/[A-Za-z0-9]/.test(tok[0])) { delim = tok[0]; rest = tok.slice(1) + rest; }
+  else return "";
+  return rest.includes(delim) ? "" : delim;
+}
+function cmdLinesOf(text) {
+  const out = [];
+  let delim = "";
+  for (const raw of text.split(/\r?\n/)) {
+    const s = raw.trim();
+    if (delim) {
+      if (s) out.push(s);
+      if (s.includes(delim)) delim = "";
+      continue;
+    }
+    if (!s || s.startsWith("!") || s.startsWith("#")) continue;
+    out.push(s);
+    delim = bannerOpenDelim(s);
+  }
+  return out;
+}
 // A generated line that needs a look by hand is a comment — "! 手で確認
 // （why）: line" — made by the backend (cmdgen.go note()), so cmdLinesOf
 // drops it and it never reaches a device as a command (it used to go out
@@ -1167,8 +1201,14 @@ async function cmdDialog(name, pathA, pathB, dir, group) {
   const now = new Date(), p2 = n => String(n).padStart(2, "0");
   // Local time (toISOString gave UTC: nine hours off in Japan).
   const stamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}_${p2(now.getHours())}${p2(now.getMinutes())}`;
+  // Nothing a device would take (every line a "! 手で確認" comment, as on a
+  // device of unknown kind): 保存 and 実行タブへ wait for a command typed
+  // in; コピー still has the list (review 2026-12-04 2nd A-5).
+  const noCmdTip = t("コマンドとして送れる行がありません（「! 手で確認」の行は送りません）。コピーして使ってください");
+  const hasCmds = cmdLinesOf(shown).length > 0;
   const noDevTip = group ? t("比較した実行のグループ「{g}」に同名の機器がありません。実行タブへは渡せません（コピーして使ってください）", { g: group })
     : t("この機器はグループ未設定の機器一覧に無いため、実行タブへは渡せません（コピーして使ってください）");
+  const runTipOk = dev ? t("実行タブを開き、この機器だけを対象にして「今回だけ入力」にコマンドを入れます（作業タイミングは「作業中」）。実行はまだしません") : noDevTip;
   const notes = [];
   if (g.noConfig) notes.push(t("A か B のログに設定の表示（show running-config 等）が無いため作れません"));
   else if (g.empty) notes.push(t("差分はありますが、コマンドにできる行がありませんでした"));
@@ -1183,12 +1223,12 @@ async function cmdDialog(name, pathA, pathB, dir, group) {
     <div class="field"><textarea id="cg-text" class="mono" style="min-height:260px;font-size:12px" spellcheck="false">${esc(shown)}</textarea></div>
     <div class="row-inline" style="gap:8px;flex-wrap:wrap">
       <input id="cg-name" placeholder="${esc(t("コマンドセット名"))}" value="${esc((dir === "forward" ? t("揃える") : t("戻す")) + "-" + name + "-" + stamp)}" style="flex:1;min-width:200px">
-      <button class="btn" id="cg-save" ${text ? "" : "disabled"}>${esc(t("コマンドセットとして保存"))}</button>
+      <button class="btn" id="cg-save" ${hasCmds ? "" : "disabled"} ${text && !hasCmds ? `data-tip="${esc(noCmdTip)}"` : ""}>${esc(t("コマンドセットとして保存"))}</button>
     </div>
     <div class="modal-actions">
       <button class="btn" id="cg-close">${esc(t("閉じる"))}</button>
       <button class="btn" id="cg-copy" ${text ? "" : "disabled"}>${esc(t("コピー"))}</button>
-      <button class="btn primary" id="cg-run" ${text && dev ? "" : "disabled"} data-tip="${esc(dev ? t("実行タブを開き、この機器だけを対象にして「今回だけ入力」にコマンドを入れます（作業タイミングは「作業中」）。実行はまだしません") : noDevTip)}">${esc(t("実行タブへ（今回だけ入力）"))}</button>
+      <button class="btn primary" id="cg-run" ${hasCmds && dev ? "" : "disabled"} data-tip="${esc(text && !hasCmds ? noCmdTip : runTipOk)}">${esc(t("実行タブへ（今回だけ入力）"))}</button>
     </div>
   </div>`);
   openModal(node, "wide");
@@ -1196,6 +1236,15 @@ async function cmdDialog(name, pathA, pathB, dir, group) {
   // 閉じる (and Esc) ask before throwing away an edited text; armed again
   // after a save as a command set (what was saved is not an edit lost).
   guardDiscard(node, "#cg-close");
+  // A command typed into a text with none turns 保存 / 実行タブへ on.
+  ta.addEventListener("input", () => {
+    const has = cmdLinesOf(ta.value).length > 0;
+    const save = node.querySelector("#cg-save"), run = node.querySelector("#cg-run");
+    save.disabled = !has;
+    if (has || !text) save.removeAttribute("data-tip"); else save.setAttribute("data-tip", noCmdTip);
+    run.disabled = !(has && dev);
+    run.setAttribute("data-tip", !has && text ? noCmdTip : runTipOk);
+  });
   node.querySelector("#cg-copy").onclick = () => copyText(ta.value, t("コマンドをコピーしました"));
   node.querySelector("#cg-save").onclick = async () => {
     const nm = node.querySelector("#cg-name").value.trim();
@@ -1222,7 +1271,19 @@ async function cmdDialog(name, pathA, pathB, dir, group) {
     for (const k in runState) delete runState[k];
     if (typeof lastRunDir !== "undefined") lastRunDir = "";
     if (typeof lastRunAfter !== "undefined") lastRunAfter = null;
-    runGroupSel = dev.group || RUN_UNGROUPED;
+    // The batch ↻ repeats goes with its results, as on the run tab's group
+    // switch (review 2026-12-04 S-2): a ⚡ failing on this device then sent
+    // the previous batch's commands to it.
+    if (typeof lastRunReq !== "undefined") { lastRunReq = null; lastRunDry = false; }
+    // And the backend's copy of them: an unlock put the cleared results
+    // (and their group) back (review 2026-12-04 2nd B).
+    if (typeof discardLastRun === "function") discardLastRun();
+    // 踏み台を使わない belongs to the group it was chosen for, as the run
+    // tab's group switch has it.
+    const nextGroup = dev.group || RUN_UNGROUPED;
+    const wasDirect = typeof runDirect !== "undefined" && runDirect && nextGroup !== runGroupSel;
+    if (wasDirect) runDirect = false;
+    runGroupSel = nextGroup;
     // This device by its exact name (runFilter.exact, views2.js), not the
     // substring filter: "lab-sw1" also showed lab-sw10… as targets.
     runFilter.text = ""; runFilter.site = ""; runFilter.status = "";
@@ -1233,6 +1294,7 @@ async function cmdDialog(name, pathA, pathB, dir, group) {
     closeModal();
     await switchTab("run");
     toast(t("『{n}』だけを対象に、作業中として実行します。「今回だけ入力」にコマンドを入れました。内容を確かめてから「▶ 一括実行」を押してください", { n: dev.name }), "ok");
+    if (wasDirect) toast(t("踏み台の選択を「機器の設定どおり」に戻しました（グループごとに選び直してください）"), "warn");
   };
 }
 

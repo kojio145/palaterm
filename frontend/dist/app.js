@@ -5,7 +5,7 @@
 const App = () => window.go.main.App;
 const rt = () => window.runtime;
 
-const APP_VERSION = "1.10.10";
+const APP_VERSION = "1.10.11";
 const APP_AUTHOR = "KJO";
 
 // ---- small helpers ----
@@ -86,9 +86,20 @@ function uiConfirm({ title = t("確認"), message = "", okLabel = "OK", cancelLa
         <button class="btn ${danger ? "danger" : "primary"}" id="uc-ok" ${danger ? "" : "autofocus"}>${esc(okLabel)}</button>
       </div>
     </div>`);
+    // An Enter held down from the button that opened the question (▶ with
+    // the focus) repeats into it and answered it unread (review 2026-12-04
+    // B): a repeated Enter, and any Enter in the first moment after it
+    // shows, does nothing while the question is up.
+    const shownAt = Date.now();
+    const guard = e => {
+      if (!node.isConnected) { document.removeEventListener("keydown", guard, true); return; }
+      if (e.key === "Enter" && (e.repeat || Date.now() - shownAt < 400)) { e.preventDefault(); e.stopPropagation(); }
+    };
+    document.addEventListener("keydown", guard, true);
+    const answer = v => { document.removeEventListener("keydown", guard, true); closeModal(); resolve(v); };
     openModal(node, "mid");
-    node.querySelector("#uc-cancel").onclick = () => { closeModal(); resolve(false); };
-    node.querySelector("#uc-ok").onclick = () => { closeModal(); resolve(true); };
+    node.querySelector("#uc-cancel").onclick = () => answer(false);
+    node.querySelector("#uc-ok").onclick = () => answer(true);
   });
 }
 
@@ -1255,7 +1266,10 @@ async function boot() {
     try { await enterApp(); return; }
     catch (e) { toast(t("読み込みに失敗しました") + ": " + terr(e), "err", { lock: true }); }
   }
-  renderLock(exists);
+  // No vault but copies of an earlier one: the lock screen offers the
+  // backup instead of a first run that would delete it (review 2026-12-04 S-3).
+  const bk = exists || typeof App().GetVaultBackups !== "function" ? null : await App().GetVaultBackups().catch(() => null);
+  renderLock(exists, bk);
 }
 
 // Translate the static sidebar texts authored in Japanese in index.html.
@@ -1271,8 +1285,28 @@ function applyStaticI18n() {
   });
 }
 
-function renderLock(exists) {
+// lockBackups: the copies of an earlier vault found at start (GetVaultBackups);
+// lockDiscard: the user chose to create a new vault without them.
+let lockBackups = null, lockDiscard = false;
+function renderLock(exists, bk) {
   const body = $("#lock-body");
+  if (bk !== undefined) lockBackups = bk;
+  const hasBk = !exists && lockBackups && (lockBackups.backup || lockBackups.broken > 0);
+  if (hasBk && lockBackups.backup && !lockDiscard) {
+    // No vault, but its backup: restore it with its password (review 2026-12-04 S-3).
+    body.innerHTML = `
+      <div class="muted" style="margin-bottom:16px;font-size:13px;line-height:1.7">
+        ${esc(t("以前の保管庫の控えがあります（{at} に保存）。マスターパスワードで復元できます。", { at: lockBackups.backupAt || "" }))}</div>
+      <div class="field"><label>${esc(t("マスターパスワード"))}</label>
+        <input id="pw" type="password" autofocus /></div>
+      <button class="btn primary" id="restore" style="width:100%">${esc(t("控えから復元"))}</button>
+      <div style="margin-top:12px;font-size:12px"><a href="#" id="lock-discard">${esc(t("控えを使わずに新しく作る…"))}</a></div>`;
+    $("#restore").onclick = doRestoreBackup;
+    $("#pw").addEventListener("keydown", e => { if (e.key === "Enter" && !e.repeat && !e.isComposing) doRestoreBackup(); });
+    $("#lock-discard").onclick = e => { e.preventDefault(); lockDiscard = true; renderLock(false); };
+    wirePasswordToggles(body);
+    return;
+  }
   if (exists) {
     body.innerHTML = `
       <div class="field"><label>${esc(t("マスターパスワード"))}</label>
@@ -1298,6 +1332,15 @@ function renderLock(exists) {
       <div class="field"><label>${esc(t("確認のため再入力"))}</label><div><input id="pw2" type="password" /></div></div>
       <button class="btn primary" id="create" style="width:100%">${esc(t("作成して開始"))}</button>
       <div class="muted" style="margin-top:12px;font-size:12px;line-height:1.7">${esc(t("機器情報は PalaTerm.exe の隣の data\\palaterm_vault.enc に暗号化して保存されます。マスターパスワードを忘れると復元できません。"))}</div>`;
+    // Copies of an earlier vault are deleted only on the confirmation in
+    // doCreate; said here before the passwords are typed (review 2026-12-04 S-3).
+    if (hasBk) {
+      $("#create").insertAdjacentHTML("beforebegin", `<div style="margin-bottom:12px;font-size:12px;line-height:1.7;color:var(--warn)">${esc(t("⚠ 以前の保管庫の控えがあります。作成すると削除します。"))}</div>`);
+      if (lockBackups.backup) {
+        $("#create").insertAdjacentHTML("afterend", `<div style="margin-top:12px;font-size:12px"><a href="#" id="lock-back">${esc(t("← 控えから復元する"))}</a></div>`);
+        $("#lock-back").onclick = e => { e.preventDefault(); lockDiscard = false; renderLock(false); };
+      }
+    }
     // Enter in the first field moves on to the confirmation (it used to do
     // nothing there); Enter in the second creates the vault.
     $("#pw").addEventListener("keydown", e => { if (e.key === "Enter" && !e.repeat && !e.isComposing) { e.preventDefault(); $("#pw2").focus(); } });
@@ -1337,7 +1380,7 @@ function lockRunCounts() {
 // (renderLock on a failure) and the next one.
 let lockBusy = false;
 function lockButtons(disabled) {
-  const b = $("#unlock") || $("#create");
+  const b = $("#unlock") || $("#create") || $("#restore");
   if (b) b.disabled = disabled;
 }
 
@@ -1377,9 +1420,58 @@ async function doCreate() {
   if (!pw) { fieldError($("#pw"), t("パスワードを入力してください")); return; }
   if (pw !== pw2) { fieldError($("#pw2"), t("確認用パスワードが一致しません")); return; }
   lockBusy = true; lockButtons(true);
-  try { await App().CreateVault(pw); await enterApp(); }
-  catch (e) { renderLock(true); toast(t("作成に失敗しました") + ": " + terr(e), "err", { lock: true }); }
+  try {
+    try { await App().CreateVault(pw); }
+    catch (e) {
+      // Copies of an earlier vault stop the creation: they are deleted only
+      // on this confirmation (review 2026-12-04 S-3).
+      if (String(e).indexOf("以前の保管庫の控えがあります") < 0) throw e;
+      const ok = await uiConfirm({
+        title: t("控えを削除して作成"),
+        message: esc(t("以前の保管庫の控え（data\\palaterm_vault.enc.bak など）を削除して、新しい保管庫を作ります。控えの機器情報は戻せなくなります。")),
+        okLabel: t("控えを削除して作成"), danger: true,
+      });
+      if (!ok) return;
+      await App().CreateVaultDiscardingBackups(pw);
+    }
+    await enterApp();
+  }
+  catch (e) {
+    // The unlock screen only when a vault is there (made, then not loaded):
+    // a creation that failed stays on this screen, the passwords as typed
+    // — the unlock screen asked for a vault that did not exist (review
+    // 2026-12-04 2nd B).
+    if (await App().VaultExists().catch(() => false)) renderLock(true);
+    toast(t("作成に失敗しました") + ": " + terr(e), "err", { lock: true });
+  }
   finally { lockBusy = false; lockButtons(false); }
+}
+
+// The backup of a vault that is gone, put back with its password (the lock
+// screen without a vault; review 2026-12-04 S-3).
+async function doRestoreBackup() {
+  if (lockBusy) return;
+  const pw = $("#pw").value;
+  if (!pw) { fieldError($("#pw"), t("パスワードを入力してください")); return; }
+  lockBusy = true; lockButtons(true);
+  try {
+    try { await App().RestoreVaultBackup(pw); }
+    catch (e) {
+      // Not restored when the backup did not open; restored but not
+      // unlocked otherwise: the unlock screen then.
+      if (await App().VaultExists().catch(() => false)) renderLock(true);
+      toast(t("復元できません") + ": " + terr(e), "err", { lock: true });
+      return;
+    }
+    toast(t("1 世代前の控えから復元しました"), "ok");
+    try {
+      await enterApp();
+      unlockNotices();
+    } catch (e) {
+      renderLock(true);
+      toast(t("ロックを解除できません") + ": " + terr(e), "err", { lock: true });
+    }
+  } finally { lockBusy = false; lockButtons(false); }
 }
 
 async function enterApp() {
@@ -1394,6 +1486,7 @@ async function enterApp() {
   // The run tab's results are not kept in Web storage across the lock (they
   // name devices and quote what they showed): the backend's copy comes back
   // here, for a batch still going and for one that finished.
+  await runRecentLoad(); // 🔍 探す's 最近使った, kept by the app across reloads
   await restoreRunFromBackend();
   switchTab(restoredTab || "devices");
   restoredTab = null;
@@ -1454,6 +1547,26 @@ async function restoreRunFromBackend() {
   }
   if (st.active) {
     running = true;
+    const actDry = lastRunDry; // the going batch's own (its rows' dry mark)
+    // A row's ⚡ or a ↻ (request.merge) going over the last batch of this
+    // group: that batch's table comes back first, quietly — and the ↻ it
+    // repeats with it — then the rows going now on top, as doRun leaves
+    // them (review 2026-12-04 2nd B: only the going rows came back).
+    const lr = st.last && st.last.request;
+    const base = req && req.merge && lr && !st.last.error && (lr.group || "") === (req.group || "") && !!lr.ungrouped === !!req.ungrouped ? st.last : null;
+    if (base) {
+      lastRunReq = { ...lr };
+      lastRunDry = !!base.dryRun;
+      applyRunDone({ ...base, restored: true, quiet: true });
+      running = true; // the going batch's run:done applies to it
+      names.forEach(n => {
+        const prev = runState[n] || {};
+        const row = { phase: "queued", dry: actDry };
+        if (actDry && prev.logPath) row.keptLog = prev.logPath;
+        if (actDry && !base.dryRun && (prev.realPending || (!prev.dry && ["error", "canceled"].includes(prev.phase)))) row.realPending = true;
+        runState[n] = row;
+      });
+    }
     // Where each device is: the backend's last event per device
     // (RunStatus.events, on a build that keeps them) fills the rows the
     // events since the reload have not touched (or left queued); a row
@@ -1464,9 +1577,10 @@ async function restoreRunFromBackend() {
     names.forEach(n => {
       const ev = evs[n], cur = runState[n];
       if (ev && ev.phase && (!cur || cur.phase === "queued" || (ended(ev.phase) && !ended(cur.phase)))) {
-        runState[n] = { phase: ev.phase, message: ev.message || "", done: ev.done || 0, total: ev.total || 0, waitSec: ev.waitSec || 0, logPath: ev.logPath || "", dry: lastRunDry };
-      } else if (!cur) runState[n] = { phase: "queued", dry: lastRunDry };
-      else if (cur.dry == null) cur.dry = lastRunDry;
+        const c = cur || {};
+        runState[n] = { phase: ev.phase, message: ev.message || "", done: ev.done || 0, total: ev.total || 0, waitSec: ev.waitSec || 0, logPath: ev.logPath || (ended(ev.phase) && c.keptLog) || "", dry: actDry, keptLog: c.keptLog, realPending: c.realPending };
+      } else if (!cur) runState[n] = { phase: "queued", dry: actDry };
+      else if (cur.dry == null) cur.dry = actDry;
     });
     if (!runTargets.length) runTargets = names.slice();
     // The overall ETA's command counts, from the request (a page reload
@@ -1480,8 +1594,10 @@ async function restoreRunFromBackend() {
   } else if (st.last) {
     // The run:done event may have reached the locked page already and
     // filled the table: then there is nothing to apply (and no second toast).
+    // Not when rows carry a ⚡'s marks (RunDone.marks): the event alone
+    // did not bring those back.
     const done = names.length && names.every(n => runState[n] && ["done", "error", "canceled"].includes(runState[n].phase));
-    if (done) { running = false; cancelling = false; return; }
+    if (done && !(st.last.marks && Object.keys(st.last.marks).length)) { running = false; cancelling = false; return; }
     running = true; // applyRunDone applies once, to a running table
     lastRunDry = !!st.last.dryRun;
     applyRunDone({ ...st.last, restored: true });
@@ -1808,7 +1924,12 @@ setInterval(async () => {
 const LOCK_DISCARDED_KEY = "palaterm.lockDiscarded";
 // ruleEditUnsaved: the 一覧の取り込み rule editor (a page) holds edits not
 // saved — a reload (lock, language) would lose them as it loses a dialog.
-function ruleEditUnsaved() { return typeof liDirty === "function" && typeof LI !== "undefined" && LI.view === "edit" && liDirty(); }
+// The 変数ルール editor (fillrule.js) is asked about the same way (review
+// 2026-12-04 A-12): a lock, a language switch or the auto-lock lost it unasked.
+function ruleEditUnsaved() {
+  if (typeof liDirty === "function" && typeof LI !== "undefined" && LI.view === "edit" && liDirty()) return true;
+  return typeof FR !== "undefined" && !!FR && FR.view === "edit" && !!FR.rule && JSON.stringify(FR.rule) !== FR.start;
+}
 
 function profileName(key) {
   const p = PROFILES.find(p => p.key === key);

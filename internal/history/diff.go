@@ -83,6 +83,10 @@ var configStamps = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)^\s*!!?\s*(last configuration change|nvram config last updated|no configuration change since|running configuration last done|startup config saved at|time:).*$`),
 	regexp.MustCompile(`(?i)^\s*:\s*written by\b.*$`),
 	regexp.MustCompile(`(?i)^\s*ntp clock-period\s+\d+\s*$`),
+	// IOS's "show startup-config" / some "show running-config" headers:
+	// "Using 1234 out of 65536 bytes" (", uncompressed size = …"). It
+	// changes with every save and is no setting (review 2026-12-04 2nd B).
+	regexp.MustCompile(`(?i)^\s*using\s+\d+\s+out\s+of\s+\d+\s+bytes\b.*$`),
 	regexp.MustCompile(`(?i)^\s*#(conf_file_ver|config-version)=.*$`),
 	regexp.MustCompile(`(?i)^\s*## last (commit|changed):.*$`),
 	regexp.MustCompile(`(?i)^\s*#\s*last modified by\b.*$`),

@@ -19,6 +19,7 @@ devices.enc
 vault.enc
 *_vault.enc
 *_vault.enc.bak
+hostkeys-pending.enc
 *.local.yaml
 
 # Logs

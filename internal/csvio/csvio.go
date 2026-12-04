@@ -165,18 +165,50 @@ func Import(text string) ([]model.Device, error) {
 // those at their defaults, and an import that replaces existing devices
 // should say so.
 func ImportInfo(text string) ([]model.Device, []string, error) {
+	ds, missing, _, err := ImportKept(text)
+	return ds, missing, err
+}
+
+// KeptColumns are the device columns whose absence keeps an existing
+// device's value on a re-import (bundle.Apply), like 端末の色 and 文字コード:
+// a column deleted in Excel used to turn 有効 back on, put the device on the
+// generic OS type, drop its command set and jump hosts… "bastions" stands
+// for every jump-host column (per hop, or the packed one of v1.6.4).
+// (review 2026-12-04 A-8)
+var KeptColumns = []string{"site", "role", "host", "conn", "port", "serialPort", "baud",
+	"osType", "commandSet", "enabled", "useGroupCreds", "authMethod", "legacyAlgos",
+	"bastionMode", "bastions"}
+
+// ImportKept is ImportInfo that also names the KeptColumns the file does
+// not have.
+func ImportKept(text string) ([]model.Device, []string, []string, error) {
 	ds, has, err := importWith(text)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	var missing []string
+	var missing, kept []string
 	// termColor / encoding: an older file keeps the devices' values (bundle).
 	for _, key := range []string{"useMyBastion", "cli", "gui", "guiScheme", "guiPort", "termColor", "encoding"} {
 		if !has(key) {
 			missing = append(missing, key)
 		}
 	}
-	return ds, missing, nil
+	for _, key := range KeptColumns {
+		if key == "bastions" {
+			hops := has("bastions")
+			for n := 1; n <= model.MaxBastions; n++ {
+				for _, f := range hopFields {
+					hops = hops || has(hopKey(n, f))
+				}
+			}
+			if !hops {
+				kept = append(kept, key)
+			}
+		} else if !has(key) {
+			kept = append(kept, key)
+		}
+	}
+	return ds, missing, kept, nil
 }
 
 func importWith(text string) ([]model.Device, func(string) bool, error) {
