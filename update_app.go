@@ -449,7 +449,8 @@ func (a *App) DownloadLatestVersion() (string, error) {
 	if n != size {
 		return "", fmt.Errorf("ダウンロードした大きさが合いません（%d / %d バイト）", n, size)
 	}
-	if want, ok := strings.CutPrefix(digest, "sha256:"); ok && !strings.EqualFold(want, hex.EncodeToString(h.Sum(nil))) {
+	sum := hex.EncodeToString(h.Sum(nil))
+	if want, ok := strings.CutPrefix(digest, "sha256:"); ok && !strings.EqualFold(want, sum) {
 		return "", fmt.Errorf("ダウンロードしたファイルの SHA-256 が、リリースに登録された値と合いません")
 	}
 	_ = os.Remove(final)
@@ -458,6 +459,7 @@ func (a *App) DownloadLatestVersion() (string, error) {
 	}
 	lastUpdate.Lock()
 	lastUpdate.path = final
+	lastUpdate.sha = sum // 入れ替えて起動し直す checks the file again against it
 	lastUpdate.Unlock()
 	return final, nil
 }
@@ -466,6 +468,7 @@ func (a *App) DownloadLatestVersion() (string, error) {
 var lastUpdate struct {
 	sync.Mutex
 	path string
+	sha  string // its SHA-256 when it was downloaded
 }
 
 // filepathSafe keeps a file name to letters, digits and . - _.

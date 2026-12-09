@@ -9,6 +9,8 @@ let UPD = { info: null, busy: "", error: "", path: "" };
 function renderUpdate() {
   const root = document.getElementById("tab-update");
   const i = UPD.info;
+  // 入れ替えて起動し直す: shown when the download is beside this exe.
+  const sw = UPD.path && UPD.swap && UPD.swap.ready ? UPD.swap : null;
   root.innerHTML = `
     <div class="page-head">
       <div><div class="page-title">${esc(t("バージョン情報"))}</div>
@@ -26,7 +28,11 @@ function renderUpdate() {
           <button class="btn run upd-big" id="upd-dl" ${UPD.busy ? "disabled" : ""}>${esc(UPD.busy === "dl" ? t("ダウンロード中…") : t("⬇ 最新版をダウンロード（{m} MB）", { m: (i.exeSize / 1048576).toFixed(1) }))}</button>`
           : `<div class="muted" style="font-size:12px;margin-top:4px">${esc(t("最新版に PalaTerm.exe が添付されていません。マニュアルのページから入手してください"))}</div>`)
         : `<div style="margin-top:8px;line-height:1.9">✓ ${esc(t("ダウンロードしました: {p}", { p: UPD.path }))}</div>
-          <div class="section-label" style="margin:10px 0 4px">${esc(t("あとの手順"))}</div>
+          ${sw ? `<div class="row-inline" style="gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn run upd-big" id="upd-swap" ${UPD.busy ? "disabled" : ""}>${esc(UPD.busy === "swap" ? t("入れ替えています…") : t("入れ替えて起動し直す"))}</button>
+            ${hintI(t("PalaTerm を閉じて、新しい版を {n} の名前で起動し直します。今の exe は、同じフォルダの {o} に移します（戻すときは、old から出して元の名前に戻します）", { n: sw.newName, o: sw.oldName }))}
+          </div>` : ""}
+          <div class="section-label" style="margin:10px 0 4px">${esc(sw ? t("手で入れ替えるときの手順") : t("あとの手順"))}</div>
           <ol class="upd-steps">
             <li>${esc(t("PalaTerm の窓をすべて閉じます（対話接続の窓も。トレイにいるときは、トレイのアイコンの右クリック → 終了）"))}</li>
             <li>${esc(i.inAppDir ? t("今の PalaTerm.exe を消してから、ダウンロードしたファイルの名前を PalaTerm.exe に変えます（同じフォルダにあります）")
@@ -63,7 +69,7 @@ function renderUpdate() {
     try { UPD.info = await App().CheckLatestVersion(); } catch (e) { UPD.error = terr(e); }
     // The exe downloaded before this check is still the latest: its steps
     // stay on the page.
-    if (UPD.info && was.info && was.path && UPD.info.latest === was.info.latest) UPD.path = was.path;
+    if (UPD.info && was.info && was.path && UPD.info.latest === was.info.latest) { UPD.path = was.path; UPD.swap = await swapState(); }
     UPD.busy = "";
     renderUpdate();
   };
@@ -81,8 +87,41 @@ function renderUpdate() {
     UPD.busy = "dl"; UPD.error = ""; UPD.path = "";
     renderUpdate();
     try { UPD.path = await App().DownloadLatestVersion(); } catch (e) { UPD.error = terr(e); }
+    if (UPD.path) UPD.swap = await swapState();
     UPD.busy = "";
     renderUpdate();
+  };
+  // 入れ替えて起動し直す (update_swap.go): asked with what closes and what
+  // waits, as of the moment it is pressed.
+  if (q("#upd-swap")) q("#upd-swap").onclick = async () => {
+    const i = UPD.info;
+    const st = await swapState();
+    UPD.swap = st;
+    // Asked again now: a batch that ran at the download may have ended.
+    if (st && st.ready && st.running) { UPD.error = t("一括実行中は入れ替えられません。実行が終わってから押してください"); renderUpdate(); return; }
+    if (!st || !st.ready) { UPD.error = t("ダウンロードした exe が見つかりません。もう一度「最新版をダウンロード」を押してください"); renderUpdate(); return; }
+    if (UPD.error) { UPD.error = ""; renderUpdate(); } // the note of a run that has ended
+    const ok = await uiConfirm({
+      title: t("入れ替えて起動し直す"),
+      message: esc(t("PalaTerm を閉じて、v{v} を {n} の名前で起動し直します。今の exe は、同じフォルダの {o} に移します（戻すときは、old から出して元の名前に戻します）。", { v: i.latest, n: st.newName, o: st.oldName }))
+        + (st.terminals > 0 ? "<br>" + esc(t("開いている対話接続の窓 {n} 個も閉じます（接続は切れます）。", { n: st.terminals })) : "")
+        + "<br>" + esc(t("起動し直した PalaTerm では、マスターパスワードを入れ直します。"))
+        + (st.schedules ? "<br>" + esc(t("予約は、マスターパスワードを入れるまで動きません。")) : "")
+        + "<br>" + esc(t("入れ替えますか？")),
+      okLabel: t("入れ替える"),
+    });
+    if (!ok) return;
+    UPD.busy = "swap"; UPD.error = "";
+    renderUpdate();
+    try {
+      await App().SwapUpdateAndRestart();
+      toast(t("新しい版を起動します。この窓は閉じます"));
+    } catch (e) {
+      UPD.error = terr(e);
+      UPD.busy = "";
+      UPD.swap = await swapState();
+      renderUpdate();
+    }
   };
   if (q("#upd-folder")) q("#upd-folder").onclick = () => App().OpenUpdateFolder().catch(e => toast(t("開けませんでした") + ": " + terr(e), "err"));
   if (q("#upd-appdir")) q("#upd-appdir").onclick = () => App().OpenAppFolder().catch(e => toast(t("開けませんでした") + ": " + terr(e), "err"));
@@ -91,6 +130,12 @@ function renderUpdate() {
   if (q("#ab-manual")) q("#ab-manual").onclick = e => { e.preventDefault(); App().OpenProjectPage("manual"); };
   // Not a button on purpose: three clicks in a row on the author's name.
   q("#ab-author").onclick = e => { if (e.detail === 3) showAuthorIcon(); };
+}
+
+// swapState asks whether the downloaded exe can take this one's place now
+// (null when the backend cannot say: no button).
+async function swapState() {
+  try { return await App().UpdateSwapState(); } catch (e) { return null; }
 }
 
 // AUTHOR_ICON: the image the three clicks pop up (a file in frontend/dist);

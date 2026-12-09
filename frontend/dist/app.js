@@ -5,7 +5,7 @@
 const App = () => window.go.main.App;
 const rt = () => window.runtime;
 
-const APP_VERSION = "1.10.12";
+const APP_VERSION = "1.10.13";
 const APP_AUTHOR = "KJO";
 
 // ---- small helpers ----

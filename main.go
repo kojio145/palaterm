@@ -24,6 +24,17 @@ import (
 var assets embed.FS
 
 func main() {
+	// The waiter of 入れ替えて起動し直す: "--relaunch <pid> <new exe> [lang]" (the old
+	// exe, run from old\; update_swap.go). Before anything else: it touches
+	// no data.
+	if len(os.Args) >= 4 && os.Args[1] == "--relaunch" {
+		lang := ""
+		if len(os.Args) >= 5 {
+			lang = os.Args[4]
+		}
+		runRelaunch(os.Args[2], os.Args[3], lang)
+		return
+	}
 	// Standalone terminal window mode:
 	// "PalaTerm.exe --connect <device ID> [--manual] [--direct] [--label <name>]".
 	// --manual opens the line without the automatic login (initial setup

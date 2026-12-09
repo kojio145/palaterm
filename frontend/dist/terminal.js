@@ -173,15 +173,17 @@ async function bootTerminalWindow() {
   document.getElementById("app").classList.add("hidden");
   document.body.style.background = "#000";
 
+  // The note (#tw-copied: コピーしました, errors) floats under the bar over
+  // the screen's top right: in the button row it wrapped the row on a narrow
+  // window, and the screen lost a line until it went (2026-12-09).
   const wrap = h(`<div style="position:fixed;inset:0;display:flex;flex-direction:column;background:#000">
-    <div id="tw-bar" style="display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:var(--bg);border-bottom:1px solid var(--border);font-family:'Segoe UI',sans-serif">
+    <div id="tw-bar" style="position:relative;display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:var(--bg);border-bottom:1px solid var(--border);font-family:'Segoe UI',sans-serif">
       <div id="tw-title" style="color:var(--text);font-size:13px;flex:1 1 120px;min-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t("対話接続"))}</div>
       <div class="tw-tools" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
         <span id="tw-bc-pill" class="pill hidden" style="background:#7c2d12;color:#fed7aa;border:1px solid #f97316"></span>
         <button class="btn sm" id="tw-bcast" data-tip="${esc(t("オンにした窓どうしで、この窓で打ったキーをすべての窓へ同時に送ります（Tera Term のブロードキャストコマンドのリアルタイムモードと同じ）。ログイン中・切断中・ロック中の窓には送りません（Alt+Shift+B でオン／オフ）"))}">${esc(t("同時入力"))}</button>
         <button class="btn sm" id="tw-tile" data-tip="${esc(t("開いている端末窓をすべて、この窓のある画面いっぱいに並べます（開いた順）"))}">${esc(t("並べ直す"))}</button>
         <button class="btn sm hidden" id="tw-break" data-tip="${esc(t("シリアル回線にブレーク信号を送ります（Alt+B。Tera Term と同じ）。Cisco の起動中に送ると ROMMON に入れます（パスワードリカバリ）"))}">${esc(t("ブレーク"))}</button>
-        <span id="tw-copied" class="pill ok hidden">${esc(t("コピーしました"))}</span>
         <button class="btn sm" id="tw-color" data-tip="${esc(t("文字色・背景色を変えます（この PC のすべての端末窓に反映）"))}">${esc(t("色"))}</button>
         <button class="btn sm" id="tw-font-dec" data-tip="${esc(t("文字を小さく（Ctrl+-）"))}">A−</button>
         <button class="btn sm" id="tw-font-inc" data-tip="${esc(t("文字を大きく（Ctrl++）"))}">A+</button>
@@ -194,6 +196,7 @@ async function bootTerminalWindow() {
         <button class="btn sm warn-outline hidden" id="tw-switch" data-tip="${esc(t("自動ログインをここで打ち切り、今の画面のまま手で操作します（機器が想定外の画面で止まっているときに）"))}">${esc(t("手動に切り替え"))}</button>
         <span id="tw-state" class="pill run">${esc(t("接続中…"))}</span>
       </div>
+      <div style="position:absolute;right:12px;top:100%;margin-top:6px;max-width:calc(100% - 24px);z-index:30;pointer-events:none;border-radius:12px;background:var(--bg)"><span id="tw-copied" class="pill ok hidden" style="white-space:normal;border-radius:12px">${esc(t("コピーしました"))}</span></div>
     </div>
     <div id="tw-takeover" class="hidden" style="display:flex;align-items:center;gap:10px;padding:6px 12px;background:#2a2412;border-bottom:1px solid #b45309;font-family:'Segoe UI',sans-serif;font-size:12px;color:#fcd34d">
       <span id="tw-takeover-msg" style="flex:1">${esc(t("自動ログインに失敗しましたが、回線はつながったままです。機器が出している画面に合わせて、ここから手で操作できます。"))}</span>
@@ -338,6 +341,7 @@ async function bootTerminalWindow() {
   term.attachCustomKeyEventHandler(e => {
     if (locked || hkOpen) return false;
     if (e.type !== "keydown" || e.metaKey) return true;
+    selBeforeKey();
     // Alt+Shift+B toggles 同時入力 (before Alt+B below, which would send a
     // break on a serial line).
     if (e.altKey && e.shiftKey && !e.ctrlKey && (e.code === "KeyB" || e.key === "b" || e.key === "B")) { toggleBcast(); return false; }
@@ -393,6 +397,9 @@ async function bootTerminalWindow() {
   function sendText(text, local) {
     if (closed || !text) return;
     if (connecting && !switchBtn.classList.contains("hidden")) { if (switchBtn.disabled) switchingHint(); else loginHint(); return; }
+    // A paste brings the screen back to the bottom, as a key does (xterm's
+    // scrollOnUserInput) and as in Tera Term (2026-12-09).
+    term.scrollToBottom();
     sendKeys(text, local);
   }
   // The confirmation is its own OS window (Tera Term style, see
@@ -403,10 +410,11 @@ async function bootTerminalWindow() {
   function openPasteDialog(text, withCR, single) {
     if (closed) return;
     term.clearSelection();
+    keySel = null;
     Term().OpenPasteWindow(bytesToB64(new TextEncoder().encode(text)), !!withCR, !!single)
       .catch(e => { if (/既に開いています/.test(String(e))) flashNote(terr(e), 0, "err"); else openPasteDialogInline(text, withCR, single); });
   }
-  rt().EventsOn("term:paste-done", () => { term.focus(); setTimeout(() => term.focus(), 150); setTimeout(() => term.focus(), 500); });
+  rt().EventsOn("term:paste-done", sent => { if (sent) term.scrollToBottom(); term.focus(); setTimeout(() => term.focus(), 150); setTimeout(() => term.focus(), 500); });
   // Whether the inline dialog's text goes to the other windows: decided
   // when it opens, as it says (the backend does the same for the window).
   let inlineRelay = false;
@@ -457,6 +465,7 @@ async function bootTerminalWindow() {
     }
     if (one && !/[\r\n]/.test(one)) {
       term.clearSelection();
+      keySel = null;
       sendText(withCR ? one + "\r" : one);
       term.focus();
       return;
@@ -618,6 +627,7 @@ async function bootTerminalWindow() {
   function closeFind() {
     findBar.classList.add("hidden");
     term.clearSelection();
+    keySel = null;
     doFit();
     term.focus();
   }
@@ -706,7 +716,7 @@ async function bootTerminalWindow() {
     copiedTimer = setTimeout(() => copiedEl.classList.add("hidden"), ms || (kind === "err" ? 6000 : 1800));
   }
   function copySelection() {
-    if (suppressCopy) return;
+    if (suppressCopy || keptSel) return;
     const s = term.getSelection();
     if (!s || s === lastCopied) return;
     lastCopied = s;
@@ -722,6 +732,42 @@ async function bootTerminalWindow() {
     selTimer = setTimeout(copySelection, 150);
   });
   document.getElementById("tw-host").addEventListener("mouseup", () => setTimeout(copySelection, 0));
+  // Typing keeps the selection (2026-12-09): xterm.js drops it on any key
+  // that produces input. Taken at the keydown, put back once the key's data
+  // comes out (typed). A click still clears it, and a column selection
+  // (Alt+drag) goes as before. The selection put back is not copied again
+  // (keptSel, until a new selection is started in the screen), even when the
+  // echo changes the text under it — the clipboard keeps what was selected.
+  // keySelAt: a key that sent nothing (Ctrl alone) leaves keySel behind;
+  // input that comes without a key later (the wheel in less) clears as before.
+  let keySel = null, keySelAt = 0, altDrag = false, keptSel = false;
+  function selBeforeKey() {
+    keySel = !altDrag && term.hasSelection() ? term.getSelectionPosition() : null;
+    keySelAt = Date.now();
+  }
+  function restoreKeySel() {
+    const p = keySel;
+    keySel = null;
+    if (!p || term.hasSelection() || Date.now() - keySelAt > 1000) return;
+    term.select(p.start.x, p.start.y, (p.end.y - p.start.y) * term.cols + p.end.x - p.start.x);
+    clearTimeout(selTimer);
+    keptSel = true;
+  }
+  document.getElementById("tw-host").addEventListener("mousedown", e => {
+    if (e.button !== 0) return; // a right-click leaves the selection as it is
+    keySel = null;
+    // Only a press that starts a selection (in the screen; with mouse
+    // reporting on, with Shift) — not one on the padding or the scrollbar.
+    const reporting = term.modes.mouseTrackingMode !== "none";
+    const vp = e.target.closest && e.target.closest(".xterm-viewport");
+    if (!e.target.closest || !e.target.closest(".xterm") || (reporting && !e.shiftKey)
+      || (vp && e.clientX >= vp.getBoundingClientRect().left + vp.clientWidth)) return;
+    keptSel = false;
+    // Shift+click extends, in the same mode (with mouse reporting on, Shift
+    // is what makes a selection at all, a new one). A double / triple click
+    // selects a word / line, never a column.
+    if (!e.shiftKey || reporting) altDrag = e.altKey && e.detail <= 1;
+  }, true);
 
   // Fit the terminal to the window, then make sure the last row really is
   // inside it. FitAddon's row count can come out one row too many (measured:
@@ -1194,6 +1240,7 @@ async function bootTerminalWindow() {
   // custom handler sends itself, Ctrl+Shift+6): to the device, unless the
   // window is in no state to take it.
   function typed(d) {
+    if (!isTermReply(d) && !isMouseReport(d)) restoreKeySel();
     if (locked || hkOpen) return;
     // After a disconnect, Enter opens the session again (the 再接続 button).
     if (closed) { if (d === "\r" && canReconnect()) reconnect(); return; }
