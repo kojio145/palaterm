@@ -505,6 +505,13 @@ var cwVlanIDs = regexp.MustCompile(`(?i)^vlan\s+(batch\s+)?(\d+(?:\s+(?:to\s+)?\
 
 func isCwVlanIDs(s string) bool { return cwVlanIDs.MatchString(strings.TrimSpace(s)) }
 
+// cwVlanRange: such a line that enters no view, a range or a batch
+// ("vlan 20 to 30", "vlan batch 20 30"); "vlan 20" alone enters the VLAN's.
+func cwVlanRange(s string) bool {
+	m := cwVlanIDs.FindStringSubmatch(strings.TrimSpace(s))
+	return m != nil && (m[1] != "" || len(strings.Fields(m[2])) > 1)
+}
+
 func cwVlanIDSet(s string) (map[int]bool, bool) {
 	m := cwVlanIDs.FindStringSubmatch(strings.TrimSpace(s))
 	if m == nil {

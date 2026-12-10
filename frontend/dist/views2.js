@@ -1662,6 +1662,20 @@ async function startRun(dryRun) {
   // (review 2026-12-04 B).
   const asked = runRequest(targets, !!dryRun);
   if (dryRun) {
+    // A check that starts a clean table takes the real batch's failed /
+    // not-yet-run rows and their ↻ with it: asked as ✕ 結果をクリア asks
+    // (review 2026-12-10). A check's own failed rows go as before.
+    const lose = keepRows ? 0 : unfinishedNames().filter(n => { const s = runState[n] || {}; return !s.dry || s.realPending; }).length;
+    // Asked below anyway (a filter, 踏み台を使わない): said there, one question.
+    const asks = runFilterActive() || runDirect;
+    // OK starts the check: the button and the question say so (as ✕'s
+    // 「クリアする」 it read as clearing only).
+    if (lose && !asks && !await uiConfirm({
+      title: t("実行結果のクリア"),
+      message: t("前回の実行結果と再実行ボタン（失敗・中止 {n}台）は消えます。<br>クリアして、接続確認を始めますか？", { n: lose }),
+      okLabel: t("⚡ 接続確認"),
+      danger: true,
+    })) return;
     // Nothing is sent and nothing is written: no question unless the run
     // is narrowed (a filter) or routed differently (踏み台を使わない).
     if (!runFilterActive() && !runDirect) { doRun(targets, true, false, keepRows, asked); return; }
@@ -1672,7 +1686,8 @@ async function startRun(dryRun) {
     const overBatch = keepRows && !lastRunDry && !!lastRunReqHere();
     const ok = await uiConfirm({
       title: t("接続確認のみ"),
-      message: t("{s}<b>{n} 台</b>に接続してログインまで確認します。<br>コマンドは送らず、ログも残しません。よろしいですか？", { s: scope, n: targets.length }) + directNote(asked.direct, targets),
+      message: t("{s}<b>{n} 台</b>に接続してログインまで確認します。<br>コマンドは送らず、ログも残しません。よろしいですか？", { s: scope, n: targets.length }) + directNote(asked.direct, targets)
+        + (lose ? `<br><span style="font-size:12px;color:var(--warn)">${esc(t("⚠ 前回の実行結果と再実行ボタン（失敗・中止 {n}台）は消えます", { n: lose }))}</span>` : ""),
       okLabel: t("⚡ 接続確認"),
     });
     if (!ok) return;
@@ -2671,7 +2686,7 @@ function renderSettings() {
 
   // Track unsaved edits so tab switches can warn (see canLeaveSettings).
   settingsDirty = myLoginsDirty = false;
-  ["set-par", "set-ct", "set-cmt", "set-dir", "set-tmpl", "set-dtmpl", "set-lock", "set-mask", "set-rc-off", "set-rc-confirm", "set-tile-bcast", "set-tile-keep", "set-st-before", "set-st-work", "set-st-after", "set-st-sched", "set-st-none", "set-join-h", "set-join-off"].forEach(id => {
+  ["set-par", "set-ct", "set-cmt", "set-login", "set-pd-ser", "set-pd-net", "set-dir", "set-tmpl", "set-dtmpl", "set-lock", "set-mask", "set-rc-off", "set-rc-confirm", "set-tile-bcast", "set-tile-keep", "set-st-before", "set-st-work", "set-st-after", "set-st-sched", "set-st-none", "set-join-h", "set-join-off"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("input", () => { settingsDirty = true; });
   });
@@ -2966,7 +2981,11 @@ function renderOSTypes() {
         INV = await App().GetInventory();
         PROFILES = await App().ListProfiles();
         renderOSTypes();
-        toast(res.same ? t("「{n}」は同じ内容で登録済みです", { n: res.name }) : t("「{n}」を読み込みました", { n: res.name }), "ok");
+        const done = res.same ? t("「{n}」は同じ内容で登録済みです", { n: res.name }) : t("「{n}」を読み込みました", { n: res.name });
+        // Steps that type a change to the device go out on every run without
+        // the change confirmation: named, shown for a minute (a click closes it; review 2026-12-10).
+        if ((res.changeSteps || []).length) toast(done + " " + t("⚠ OSタイプの手順に、機器の設定を変更するコマンドを送る行があります。この行は実行のたびに確認なしで送られるので、内容を確認してください: {g}", { g: res.changeSteps.map(terr).join(" ／ ") }), "warn", { ms: 60000 });
+        else toast(done, "ok");
       }
     } catch (e) { toast(t("読み込み失敗") + ": " + terr(e), "err"); }
   };
@@ -3138,7 +3157,11 @@ function editProfile(prof, tpl) {
         prompt: node.querySelector("#p-prompt").value.trim(),
         morePrompt: node.querySelector("#p-more").value.trim(),
         login,
-        pager: pagerLines.map(l => ({ send: l })),
+        // As disconnect below: a line whose send is still there keeps its
+        // expect / delayMs (a hand-written JSON's; review 2026-12-10).
+        pager: (pagerLines.join("\n") === pagerCmd && (p.pager || []).length)
+          ? p.pager
+          : pagerLines.map(l => { const o = (p.pager || []).find(st => (st.send || "") === l); return o ? { ...o } : { send: l }; }),
         // The textarea only shows the send of each disconnect step: a step
         // whose send is still there keeps its expect (an edit of one line
         // used to drop the expects of all of them).

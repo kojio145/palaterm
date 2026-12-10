@@ -33,11 +33,14 @@ const (
 	rePassphrase = `(?i)(?:^|[\r\n])[ \t]*enter passphrase for key '[^'\r\n]*':[ \t]*\z`
 	// reShellDone is a generic shell prompt ending the output, after landing
 	// on a hop (the tail, like reShellTail: "$" alone ran through line
-	// breaks, so a MOTD line ending in "%" passed for the prompt).
-	reShellDone = `[>#$%\]][ \t]*\z`
+	// breaks, so a MOTD line ending in "%" passed for the prompt). Blanks
+	// and the escape sequences a shell prints after its prompt may follow,
+	// as after a device's prompt (tailPad): a hop whose prompt ends in
+	// "\x1b[K" or a color reset was never at its shell (review 2026-12-10).
+	reShellDone = `[>#$%\]]` + tailPad
 	// reShellTail is a shell prompt as the line the hop is on now: with the
 	// far end silent on it for a while, the hop is in (see expectHop).
-	reShellTail = `[>#$%\]][ \t]*\z`
+	reShellTail = `[>#$%\]]` + tailPad
 )
 
 // traverseBastions walks the jump-host chain and then jumps to the device,
@@ -67,7 +70,7 @@ func (r *Runner) traverseBastions(ctx context.Context, exp *expecter, bastions [
 	// PREVIOUS hop's shell, so that hop's JumpCommand template applies.
 	for i := 1; i < len(bastions); i++ {
 		next := bastions[i]
-		from := landing{target: next.Host, prompt: currentLine(exp.Transcript()), mark: exp.Mark()}
+		from := landing{target: next.Host, prompt: hopPrompt(exp.Transcript()), mark: exp.Mark()}
 		keyed, err := jumpToKey(ctx, exp, bastions[i-1].JumpCommand, next.Method, next.Host, next.Username, next.Port, next.AuthMethod, next.KeyPassphrase, next.LegacyAlgos, timeout)
 		if err != nil {
 			return nil, fmt.Errorf("踏み台%d段目へのジャンプに失敗: %w", i+1, err)
@@ -94,7 +97,7 @@ func (r *Runner) traverseBastions(ctx context.Context, exp *expecter, bastions [
 		method = model.BastionSSH
 	}
 	last := bastions[len(bastions)-1]
-	to := &landing{target: dev.Host, prompt: currentLine(exp.Transcript()), mark: exp.Mark(),
+	to := &landing{target: dev.Host, prompt: hopPrompt(exp.Transcript()), mark: exp.Mark(),
 		// An SSH device on a password shows a login or password prompt
 		// before any shell: none seen, nothing was logged into (see check).
 		needLogin: method == model.BastionSSH && dev.AuthMethod != model.AuthPublicKey}
@@ -144,18 +147,48 @@ var reJumpFailed = regexp.MustCompile(`(?im)^[ \t]*(?:\[?(?:[A-Za-z0-9_.@\-]+:[ 
 
 // jumpFailLine is the hop's line saying the jump failed ("" for none), cut
 // to a readable length, escape sequences and control characters out.
-func jumpFailLine(text string) string {
+//
+// "command not found" is the jump failing only on a line that names the
+// jump command — ssh, telnet, or a program word of the command typed
+// (typed, for a hop whose jump command is another program): "bash: ssh:
+// command not found", "zsh: command not found: ssh". A far end entered
+// with a key whose login script prints "-bash: lab-motd: command not
+// found" is in, and was stopped as a failed jump (review 2026-12-10 B-3).
+func jumpFailLine(text string, typed ...string) string {
 	text = cleanTerminal(text)
-	loc := reJumpFailed.FindStringIndex(text)
-	if loc == nil {
-		return ""
+	for _, loc := range reJumpFailed.FindAllStringIndex(text, -1) {
+		start := strings.LastIndexAny(text[:loc[0]], "\r\n") + 1
+		end := len(text)
+		if j := strings.IndexAny(text[loc[0]:], "\r\n"); j >= 0 {
+			end = loc[0] + j
+		}
+		if strings.HasSuffix(strings.ToLower(text[loc[0]:loc[1]]), "command not found") && !namesJumpCommand(text[start:end], typed) {
+			continue
+		}
+		return lastLine(text[start:end])
 	}
-	start := strings.LastIndexAny(text[:loc[0]], "\r\n") + 1
-	end := len(text)
-	if j := strings.IndexAny(text[loc[0]:], "\r\n"); j >= 0 {
-		end = loc[0] + j
+	return ""
+}
+
+// namesJumpCommand reports that line has ssh, telnet or one of typed as a
+// word of its own ("ssh-agent" is another program).
+func namesJumpCommand(line string, typed []string) bool {
+	words := strings.FieldsFunc(strings.ToLower(line), func(r rune) bool {
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_.+-", r))
+	})
+	for _, w := range words {
+		if w == "ssh" || w == "telnet" {
+			return true
+		}
+		for _, t := range typed {
+			for _, tw := range strings.Fields(strings.ToLower(t)) {
+				if w == tw {
+					return true
+				}
+			}
+		}
 	}
-	return lastLine(text[start:end])
+	return false
 }
 
 // jumpAdvice is what to check for the failure a hop reported.
@@ -245,9 +278,10 @@ func failedJump(target, line string) error {
 
 // jumpFailure inspects what arrived since the jump command (text) for a
 // failed jump: the hop's failure words, or its own prompt (from) back at
-// the tail. nil when neither is there.
-func jumpFailure(text, target, from string) error {
-	if line := jumpFailLine(text); line != "" {
+// the tail. nil when neither is there. typed is the jump command's program
+// words (see jumpFailLine).
+func jumpFailure(text, target, from string, typed ...string) error {
+	if line := jumpFailLine(text, typed...); line != "" {
 		return failedJump(target, line)
 	}
 	if atPrompt(text, from) {
@@ -264,6 +298,29 @@ func currentLine(text string) string {
 		text = text[i+1:]
 	}
 	return strings.TrimSpace(text)
+}
+
+// hopPrompt is the prompt of the hop a jump is about to be typed on: the
+// line the output is on now (currentLine). A hop that prints a line of its
+// own after its prompt ("jump1# ", then a log line and a line break) leaves
+// that line empty, and an empty prompt switched off every back-at-the-hop
+// check of the jump: a jump that failed in words reJumpFailed does not know
+// then passed the hop's shell for the device (review 2026-12-10 A-1). There
+// the prompt is the last line of the output that ends in a prompt
+// character. Nothing is typed to find it.
+func hopPrompt(text string) string {
+	if cur := currentLine(text); cur != "" {
+		return cur
+	}
+	text = reEscape.ReplaceAllString(text, "")
+	for end := len(text); end > 0; {
+		start := strings.LastIndexAny(text[:end], "\r\n") + 1
+		if line := strings.TrimSpace(text[start:end]); line != "" && strings.ContainsRune(`>#$%]`, rune(line[len(line)-1])) {
+			return line
+		}
+		end = start - 1
+	}
+	return ""
 }
 
 // atPrompt reports that text ends on prompt, a hop's prompt line. Only a
@@ -326,7 +383,7 @@ func (l *landing) check(exp *expecter) error {
 		// (a banner may well say "connection closed").
 		before, loggedIn = since[:loc[0]], true
 	}
-	if line := jumpFailLine(before); line != "" {
+	if line := jumpFailLine(before, exp.jumpTyped()); line != "" {
 		return failedJump(l.target, line)
 	}
 	if l.prompt != "" && currentLine(exp.Transcript()) == l.prompt {
@@ -362,7 +419,7 @@ func (l *landing) failed(exp *expecter) error {
 	if loc := reLoginOrPassword.FindStringIndex(since); loc != nil && !atPrompt(since, l.prompt) {
 		since = since[:loc[0]]
 	}
-	return jumpFailure(since, l.target, l.prompt)
+	return jumpFailure(since, l.target, l.prompt, exp.jumpTyped())
 }
 
 // reLoginOrPassword is a login or password prompt's words wherever they
@@ -428,15 +485,19 @@ func jumpToKey(ctx context.Context, exp *expecter, template string, method model
 		return false, fmt.Errorf("踏み台で使うユーザー名に使えない文字（空白・記号 ; | & $ など）が含まれています: %q", user)
 	}
 	cmd := buildJumpCommand(template, method, host, user, port)
+	exp.setJumpTyped(cmd)
+	exp.watchHostKey(time.Time{}) // the jump before this one is over
 	// The hop's prompt as it stands now: seen again before anything else, the
 	// jump fell straight back to the hop (see reJumpFailed).
 	from := currentLine(exp.Transcript())
 	var extra []string
+	answered := false // this jump's host-key question has had its yes
 	for attempt := 0; ; attempt++ {
 		exp.Drain()
 		if err := exp.Send(withSSHOptions(cmd, extra)); err != nil {
 			return false, err
 		}
+		sent := time.Now()
 		// A first-connection host-key prompt, or OpenSSH refusing the far
 		// end's algorithms, both show up within moments of the command. The
 		// far end's own login prompt showing up instead means the jump is
@@ -450,6 +511,7 @@ func jumpToKey(ctx context.Context, exp *expecter, template string, method model
 			_ = exp.Expect(ctx, reYesNo, time.Second)
 			exp.Drain()
 			_ = exp.Send("yes")
+			answered = true
 			// The key's passphrase is asked after the host key is accepted.
 			if seen, err = jumpSeen(ctx, exp, host, from); err != nil {
 				return false, err
@@ -457,14 +519,23 @@ func jumpToKey(ctx context.Context, exp *expecter, template string, method model
 		}
 		if seen == "passphrase" {
 			if auth != model.AuthPublicKey {
-				return false, fmt.Errorf("%s で %s へ入るときに鍵のパスフレーズを聞かれましたが、この接続先の SSH 認証方式は「公開鍵」ではないため送りませんでした。踏み台の上にある鍵で入るなら、その機器（踏み台なら踏み台）の認証方式を「公開鍵」にしてパスフレーズを「秘密鍵のパスフレーズ」欄に入れてください", shellName(exp), host)
+				return false, fmt.Errorf("%s で %s へ入るときに鍵のパスフレーズを聞かれましたが、この接続先の SSH 認証方式は「公開鍵」ではないため送りませんでした。踏み台の上にある鍵で入るなら、その機器（踏み台なら踏み台）の認証方式を「公開鍵」にしてパスフレーズを「秘密鍵のパスフレーズ」欄に入れてください", shellName(from), host)
 			}
-			return true, answerPassphrase(ctx, exp, host, passphrase)
+			return true, answerPassphrase(ctx, exp, host, from, passphrase)
 		}
 		if seen == "shell" {
 			return true, nil // in without a prompt: none is coming
 		}
 		if seen != "negotiate" {
+			if seen == "" && method == model.BastionSSH && !answered {
+				// Nothing yet: the far end is on its way, and whoever logs
+				// into it waits for its prompt from here. A host-key
+				// question arriving in that wait is still answered, for as
+				// long as the login may take (see watchHostKey). One answered
+				// above is not asked again: a second "yes" would go to
+				// whatever shows those words next.
+				exp.watchHostKey(sent.Add(timeout))
+			}
 			return false, nil
 		}
 		// Let the line finish so the offer is readable, then land back on the
@@ -473,10 +544,10 @@ func jumpToKey(ctx context.Context, exp *expecter, template string, method model
 		opt := negotiateFix(exp.Transcript())
 		_ = exp.Expect(ctx, reShellDone, 3*time.Second)
 		if !legacy {
-			return false, fmt.Errorf("%s の ssh が %s と暗号方式を合意できません（%s）。機器が古い方式しか持たない場合は、その機器（踏み台なら踏み台）の「レガシー暗号を許可」をオンにするか、踏み台のジャンプコマンド欄で -o オプションを指定してください", shellName(exp), host, lastNegotiateLine(exp.Transcript()))
+			return false, fmt.Errorf("%s の ssh が %s と暗号方式を合意できません（%s）。機器が古い方式しか持たない場合は、その機器（踏み台なら踏み台）の「レガシー暗号を許可」をオンにするか、踏み台のジャンプコマンド欄で -o オプションを指定してください", shellName(from), host, lastNegotiateLine(exp.Transcript()))
 		}
 		if opt == "" || attempt >= maxNegotiateRetries || containsStr(extra, opt) {
-			return false, fmt.Errorf("%s の ssh が %s と暗号方式を合意できません（%s）。機器が古い方式しか持たない場合は踏み台のジャンプコマンド欄で -o オプションを指定してください", shellName(exp), host, lastNegotiateLine(exp.Transcript()))
+			return false, fmt.Errorf("%s の ssh が %s と暗号方式を合意できません（%s）。機器が古い方式しか持たない場合は踏み台のジャンプコマンド欄で -o オプションを指定してください", shellName(from), host, lastNegotiateLine(exp.Transcript()))
 		}
 		extra = append(extra, opt)
 	}
@@ -503,7 +574,7 @@ func jumpSeen(ctx context.Context, exp *expecter, target, from string) (string, 
 		case exp.Seen(reCredPrompt):
 			return "login", nil
 		}
-		if err := jumpFailure(exp.Pending(), target, from); err != nil {
+		if err := jumpFailure(exp.Pending(), target, from, exp.jumpTyped()); err != nil {
 			return "", err
 		}
 		if atShell(exp) {
@@ -524,9 +595,10 @@ func jumpSeen(ctx context.Context, exp *expecter, target, from string) (string, 
 // answerPassphrase sends the key passphrase the hop's ssh asked for. Asked
 // again, the passphrase was wrong: said so, instead of waiting out a login
 // that will not come (OpenSSH asks three times, then falls back or gives up).
-func answerPassphrase(ctx context.Context, exp *expecter, host, passphrase string) error {
+// from is the hop's prompt line, which names it in the errors (shellName).
+func answerPassphrase(ctx context.Context, exp *expecter, host, from, passphrase string) error {
 	if passphrase == "" {
-		return fmt.Errorf("%s で %s へ入る鍵のパスフレーズを聞かれましたが、「秘密鍵のパスフレーズ」が空です。その機器（踏み台なら踏み台）の SSH 認証方式を「公開鍵」にし、踏み台の上にある鍵のパスフレーズを「秘密鍵のパスフレーズ」欄に入れてください（踏み台経由では秘密鍵ファイル欄は使いません）", shellName(exp), host)
+		return fmt.Errorf("%s で %s へ入る鍵のパスフレーズを聞かれましたが、「秘密鍵のパスフレーズ」が空です。その機器（踏み台なら踏み台）の SSH 認証方式を「公開鍵」にし、踏み台の上にある鍵のパスフレーズを「秘密鍵のパスフレーズ」欄に入れてください（踏み台経由では秘密鍵ファイル欄は使いません）", shellName(from), host)
 	}
 	_ = exp.Expect(ctx, rePassphrase, time.Second)
 	exp.Drain()
@@ -536,11 +608,11 @@ func answerPassphrase(ctx context.Context, exp *expecter, host, passphrase strin
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if exp.Seen(rePassphrase) {
-			return fmt.Errorf("%s で %s へ入る鍵のパスフレーズが違うため、入れませんでした（「秘密鍵のパスフレーズ」欄を確認してください）", shellName(exp), host)
+			return fmt.Errorf("%s で %s へ入る鍵のパスフレーズが違うため、入れませんでした（「秘密鍵のパスフレーズ」欄を確認してください）", shellName(from), host)
 		}
 		// The key refused ("Permission denied (publickey)."), the hop's shell
 		// prompt follows: that prompt is no sign of having arrived.
-		if line := jumpFailLine(exp.Pending()); line != "" {
+		if line := jumpFailLine(exp.Pending(), exp.jumpTyped()); line != "" {
 			return failedJump(host, line)
 		}
 		// A shell prompt counts once the far end has left it standing
@@ -616,11 +688,13 @@ func lastNegotiateLine(transcript string) string {
 // reUserAtHost is a "user@host" as a shell prompt shows it.
 var reUserAtHost = regexp.MustCompile(`\[?([A-Za-z0-9._-]+@[A-Za-z0-9._-]+)`)
 
-// shellName names the hop in an error: the last "user@host" prompt seen, or
-// just 踏み台 when the prompt gives nothing away.
-func shellName(exp *expecter) string {
-	tr := exp.Transcript()
-	if m := reUserAtHost.FindAllStringSubmatch(tr, -1); len(m) > 0 {
+// shellName names the hop in an error by the "user@host" of its prompt
+// line (prompt, as it stood before the jump command), or just 踏み台 when
+// the prompt gives nothing away. The last "user@host" of the whole output
+// was the jump command's own echo ("ssh ops@192.0.2.21"): the error named
+// the far end as the jump host (review 2026-12-10 B-2).
+func shellName(prompt string) string {
+	if m := reUserAtHost.FindAllStringSubmatch(prompt, -1); len(m) > 0 {
 		return "踏み台 " + m[len(m)-1][1]
 	}
 	return "踏み台"
@@ -698,7 +772,7 @@ func expectHop(ctx context.Context, exp *expecter, pattern, skip string, from la
 		}
 		// (No target: the first hop, reached without a jump.)
 		if from.target != "" {
-			if ferr := jumpFailure(exp.Pending(), from.target, from.prompt); ferr != nil {
+			if ferr := jumpFailure(exp.Pending(), from.target, from.prompt, exp.jumpTyped()); ferr != nil {
 				return ferr
 			}
 		}
@@ -772,7 +846,7 @@ func expectHopShell(ctx context.Context, exp *expecter, skip string, from landin
 			return ErrClosed
 		}
 		if !tail && from.target != "" {
-			if ferr := jumpFailure(exp.Pending(), from.target, from.prompt); ferr != nil {
+			if ferr := jumpFailure(exp.Pending(), from.target, from.prompt, exp.jumpTyped()); ferr != nil {
 				return ferr
 			}
 		}

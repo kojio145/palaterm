@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +51,11 @@ type App struct {
 	runActive bool        // a batch is in progress (blocks a second concurrent batch)
 	runReq    *RunRequest // the by-hand batch's request while it runs (GetRunStatus)
 	runSched  string      // the 予約 running it ("" = started by hand)
+	// swapping: 入れ替えて起動し直す is under way (SwapUpdateAndRestart):
+	// no batch starts — a 予約 waits as for a busy slot, one by hand is
+	// refused — until PalaTerm ends, or the swap is undone (review
+	// 2026-12-10). A batch started then was cut short by the quit.
+	swapping bool
 
 	// Host keys pinned during a batch are saved shortly after, together
 	// (persistSoon), not one vault write per device inside the handshake.
@@ -115,6 +122,10 @@ type App struct {
 	// The file PickImportFile's dialog chose last: the only one
 	// PreviewImportFile / ApplyImport read (the page hands the path back).
 	importPath string
+	// importSig is the SHA-256 of what the last preview of importPath read
+	// (importSig): ApplyImport reads the file again and applies it only
+	// when it is still that (review 2026-12-10).
+	importSig string
 
 	// The device list PickListFile's dialog chose last: the only file the
 	// 一覧の取り込み bindings read (pickedList), as importPath above.
@@ -335,6 +346,33 @@ func (a *App) pinHostKey(addr, fingerprint string) {
 		a.inv.KnownHostKeys = map[string]string{}
 	}
 	a.inv.KnownHostKeys[addr] = fingerprint
+	a.mu.Unlock()
+	a.persistSoon()
+}
+
+// pinChildHostKey records a host key a terminal window (--connect) saw for
+// the first time and accepted (termEventPinHostKey; review 2026-12-10 A-3):
+// the child never writes the vault, so a device used only in terminal
+// windows used to be a first sight again at every window. Only where the
+// vault has no key for addr (mergeFilePins' rule): a pin the vault holds is
+// never replaced from a child — "機器を交換したので許可して再接続" drops the
+// stale pin first (termEventClearHostKey, read before this line on the same
+// pipe). With the vault locked the key is dropped: no new terminal window
+// opens until the unlock, and the window holds it for its own lifetime.
+func (a *App) pinChildHostKey(addr, fingerprint string) {
+	if addr == "" || fingerprint == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.inv == nil {
+		a.mu.Unlock()
+		return
+	}
+	if _, ok := a.inv.KnownHostKeys[addr]; ok {
+		a.mu.Unlock()
+		return
+	}
+	a.inv.KnownHostKeys = mergeFilePins(a.inv.KnownHostKeys, map[string]string{addr: fingerprint})
 	a.mu.Unlock()
 	a.persistSoon()
 }
@@ -1145,6 +1183,7 @@ func (a *App) Lock() {
 	// its name conflict, and the bundle the import screen was showing, go
 	// with the vault they were read for.
 	a.pendingImport, a.importPath, a.listPath = nil, "", ""
+	a.importSig = ""
 	a.mu.Unlock()
 	// So does the device list last read for 一覧の取り込み (passwords in
 	// it) — after the vault is closed: a read in progress keeps its file
@@ -1230,6 +1269,7 @@ func (a *App) ResetVault(current string) error {
 	a.runRecent = nil   // nor its group names
 	a.pinFileTaken = nil
 	a.pendingImport, a.importPath, a.listPath = nil, "", ""
+	a.importSig = ""
 	a.mu.Unlock()
 	// The GUI windows are logged into the devices just deleted: they close
 	// with the vault, as at Lock. So do the terminal windows — each holds
@@ -2900,6 +2940,10 @@ func (a *App) run(req RunRequest) error {
 		a.mu.Unlock()
 		return err
 	}
+	if a.swapping {
+		a.mu.Unlock()
+		return errSwapping
+	}
 	ctx, cancel := a.beginRunLocked("")
 	a.mu.Unlock()
 	// A retry into the original folder, when that folder qualifies; the
@@ -4302,9 +4346,9 @@ func (a *App) spawnTerminal(id string, manual, direct bool, extra []string) (*te
 	if err != nil {
 		return nil, err
 	}
-	// The child never writes the vault; it reports the one thing it needs
-	// persisted — the user allowing a changed host key — on stdout, and the
-	// main window applies it. 同時入力 and 並べ直す come up the same way
+	// The child never writes the vault; it reports what it needs persisted
+	// — the user allowing a changed host key, a host key first seen there —
+	// on stdout, and the main window applies it. 同時入力 and 並べ直す come up the same way
 	// (broadcast.go).
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -4439,12 +4483,54 @@ func (a *App) ConfirmQuit() {
 // user accepted a changed host key, followed by the device ID.
 const termEventClearHostKey = "PALATERM clear-hostkey"
 
+// termEventPinHostKey is the stdout line a terminal window prints when it
+// accepted a host key on first sight: "<base64 name> <base64 fingerprint>"
+// (the fingerprint has a space in it). See pinChildHostKey.
+const termEventPinHostKey = "PALATERM pin-hostkey"
+
+// childPinLine is the line for a host key first seen in a terminal window.
+func childPinLine(addr, fp string) string {
+	return termEventPinHostKey + " " + base64.StdEncoding.EncodeToString([]byte(addr)) + " " + base64.StdEncoding.EncodeToString([]byte(fp))
+}
+
+// parseChildPinLine reads childPinLine's fields back (the part after the
+// prefix); ok is false for anything else.
+func parseChildPinLine(rest string) (addr, fp string, ok bool) {
+	f := strings.Fields(rest)
+	if len(f) != 2 {
+		return "", "", false
+	}
+	a, err1 := base64.StdEncoding.DecodeString(f[0])
+	b, err2 := base64.StdEncoding.DecodeString(f[1])
+	if err1 != nil || err2 != nil || len(a) == 0 || len(b) == 0 || len(a) > 4096 || len(b) > 512 {
+		return "", "", false
+	}
+	return string(a), string(b), true
+}
+
+// childHostKeys is a terminal window's host-key store: the window's own
+// pins (memHostKeys), and a key first seen here reported to the main
+// window, which records it in the vault where it has none (A-3).
+type childHostKeys struct {
+	mem  *memHostKeys
+	emit func(string)
+}
+
+func (c *childHostKeys) GetHostKey(addr string) string { return c.mem.GetHostKey(addr) }
+
+func (c *childHostKeys) SetHostKey(addr, fp string) {
+	c.mem.SetHostKey(addr, fp)
+	if c.emit != nil {
+		c.emit(childPinLine(addr, fp))
+	}
+}
+
 // ---- command set file export / import (旧 Show_Command_Pattern_*.list 相当) ----
 
 // appVersion is recorded in bundle manifests. The About screen has its own
 // copy (APP_VERSION in frontend/dist/app.js) and the exe resource lives in
 // build/windows/winres.json — bump all three together.
-const appVersion = "1.10.13"
+const appVersion = "1.10.14"
 
 // FileImport is what reading one command-set or OS-profile file did. When a
 // set / profile of that name is already there (and differs), nothing was
@@ -4462,6 +4548,10 @@ type FileImport struct {
 	// says how each goes (ResolveCommandSetLines) or drops the file
 	// (ResolveFileImport "cancel") (2nd final review 2026-12-04 A-2).
 	Ambiguous []bundle.AmbiguousLine `json:"ambiguous,omitempty"`
+	// ChangeSteps: an OS profile file's steps that type a line read as a
+	// change to the device (bundle.ChangeSteps; review 2026-12-10), for
+	// the page to show.
+	ChangeSteps []string `json:"changeSteps,omitempty"`
 }
 
 // pendingImport is a read file waiting for the answer to its conflict, or
@@ -4621,6 +4711,7 @@ func (a *App) ResolveFileImport(choice string) (FileImport, error) {
 		res = a.importSetLocked(*pend.set, choice)
 	} else {
 		res, changed = a.importProfileLocked(*pend.prof, choice)
+		res.ChangeSteps = bundle.ChangeSteps(*pend.prof)
 	}
 	a.mu.Unlock()
 	if changed != nil {
@@ -4766,6 +4857,7 @@ func (a *App) ImportOSProfileFile() (FileImport, error) {
 	}
 	snap := a.snapshotLocked() // a failed save takes it out again (review 2026-12-04 B)
 	res, changed := a.importProfileLocked(p, "")
+	res.ChangeSteps = bundle.ChangeSteps(p)
 	a.pendingImport = nil
 	if res.Conflict != "" {
 		a.pendingImport = &pendingImport{prof: &p}
@@ -4971,9 +5063,22 @@ func (a *App) previewImport(path, targetGroup string, overwriteShared bool) (*Im
 		return nil, errVaultLocked
 	}
 	pv.Summary = bundle.Preview(a.inv, c, bundle.Options{TargetGroup: targetGroup, OverwriteShared: overwriteShared})
+	a.importSig = importSig(c)
 	a.mu.Unlock()
 	return pv, nil
 }
+
+// importSig names the content an import read — the manifest and every file
+// it names, as parsed — so the apply can tell the files changed after the
+// confirmation screen showed them (as 一覧の取り込み does: ruleSig).
+func importSig(c bundle.Contents) string {
+	b, _ := json.Marshal(c)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// errImportChanged: the file changed between the confirmation and 読み込む.
+var errImportChanged = errors.New("確認画面を表示した後で、ファイルの内容が変わりました。もう一度「読込」からファイルを選び直してください")
 
 // readImportFile loads a manifest (.json) as a bundle or anything else as a
 // devices CSV.
@@ -5001,6 +5106,12 @@ func (a *App) ApplyImport(path, targetGroup string, overwriteShared bool) (*bund
 	if a.inv == nil {
 		a.mu.Unlock()
 		return nil, errVaultLocked
+	}
+	// What the confirmation screen showed, or nothing: the file read again
+	// here is applied only when it still reads the same (review 2026-12-10).
+	if a.importSig == "" || importSig(c) != a.importSig {
+		a.mu.Unlock()
+		return nil, errImportChanged
 	}
 	snap := a.snapshotLocked()
 	before := slices.Clone(a.inv.Devices)

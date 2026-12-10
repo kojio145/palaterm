@@ -847,6 +847,11 @@ type Summary struct {
 	// 手順 2: 「sername:」 → {password}", see model.SecretSteps): shown on
 	// the import screen like SecretCommands.
 	SecretSteps []string `json:"secretSteps"`
+	// ChangeSteps lists the bundle's profile steps that type a line
+	// guard.Check reads as a change ("profile: ログイン手順 3: write memory
+	// （設定の保存）", see ChangeSteps): those go out on every run without
+	// the change confirmation, so the import screen shows them first.
+	ChangeSteps []string `json:"changeSteps"`
 	// GroupNoCreds lists imported devices that log in with their group's
 	// default credentials (useGroupCreds) while that group has none here
 	// (a group this import created without them, or an existing one left
@@ -885,6 +890,7 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 	s.CredsKept = []string{}
 	s.CredsNewHost = []string{}
 	s.SecretSteps = []string{}
+	s.ChangeSteps = []string{}
 	s.GroupNoCreds = []string{}
 	// A file without 端末の色 (older than v1.8.0) leaves the devices'
 	// colours as they are rather than clearing them: a display preference,
@@ -922,6 +928,9 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 		s.Profiles++
 		for _, line := range model.SecretSteps(p) {
 			s.SecretSteps = append(s.SecretSteps, p.Name+": "+line)
+		}
+		for _, line := range ChangeSteps(p) {
+			s.ChangeSteps = append(s.ChangeSteps, p.Name+": "+line)
 		}
 		i, keyHit := profByKey[p.Key]
 		// The same key under another name is the same profile only when it

@@ -52,7 +52,9 @@ const (
 	// Cisco / NEC "configure terminal", "conf t", NX-OS "configure", bare
 	// "config" (IOS takes the prefix; FortiGate's global mode), Juniper
 	// "configure" / "edit", Yamaha "administrator", NEC IX "svintr-config".
-	configModeCommon = `conf(ig(ure)?)?(\s+t(erminal)?)?(\s|$)|config\s+\S|svintr-config(\s|$)|edit(\s|$)|administrator(\s|$)`
+	// Any prefix of "configure" from "conf" ("confi t", "configu
+	// terminal": review 2026-12-10 A-2).
+	configModeCommon = `conf(i(g(u(re?)?)?)?)?(\s+t(erminal)?)?(\s|$)|config\s+\S|svintr-config(\s|$)|edit(\s|$)|administrator(\s|$)`
 	// Comware / VRP "system-view" and its short form "sys" (bare).
 	configModeComware = `system-view(\s|$)|sys(tem)?$`
 	// A shell on the device: EOS "bash", Junos "start shell".
@@ -72,10 +74,11 @@ const (
 	// Junos / PAN-OS "request …".
 	reloadRequest = `request\s+(restart|shutdown)\s|request\s+system\s+(reboot|halt|power-off|private-data-reset)(\s|$)|request\s+(vmhost|chassis|high-availability)\s`
 	// FortiGate "execute …" ("exe" and "exec" too).
-	reloadFortiOS = `exe(c(ute)?)?\s+(reboot|shutdown|factoryreset|ha\s+failover|router\s+restart|disconnect-admin-session|wireless-controller\s+reset-wtp)(\s|$)`
+	reloadFortiOS = `exe(c(ute)?)?\s+(reboot|shutdown|factoryreset2?|ha\s+failover|ha\s+reset-uptime|router\s+restart|disconnect-admin-session|wireless-controller\s+reset-wtp)(\s|$)`
 	// Comware / VRP "schedule reboot", AlliedWare Plus "atmf reboot-rolling",
 	// ArubaOS-Switch bare "boot", NetScreen bare "reset".
-	reloadOthers = `schedule\s+reboot(\s|$)|atmf\s+reboot(-rolling)?(\s|$)|boot$|reset$`
+	// PAN-OS "debug software restart process …" (review 2026-12-10).
+	reloadOthers = `debug\s+software\s+restart(\s|$)|schedule\s+reboot(\s|$)|atmf\s+reboot(-rolling)?(\s|$)|boot$|reset$`
 	// Linux: init levels, systemctl's power verbs.
 	reloadLinux = `init\s+[06](\s|$)|systemctl\s+(reboot|poweroff|halt|kexec|kill)(\s|$)|telinit\s+[06](\s|$)`
 
@@ -89,12 +92,14 @@ const (
 	eraseCiscoShort = `(del(e(te?)?)?|era(se?)?|form(at?)?)\s|(wr(i(te?)?)?\s+er(a(se?)?)?|squeeze)(\s|$)`
 	// Junos / PAN-OS / VyOS: zeroize, storage cleanup, the rescue config,
 	// loading a config over the candidate (factory-default, override, …).
-	eraseRequest = `request\s+system\s+(zeroize|storage\s+cleanup|configuration\s+rescue\s+delete)(\s|$)|load\s+(factory-default|override|replace|merge|config|/)`
+	// Junos "file delete" (review 2026-12-10).
+	eraseRequest = `file\s+delete\s|request\s+system\s+(zeroize|storage\s+cleanup|configuration\s+rescue\s+delete)(\s|$)|load\s+(factory-default|override|replace|merge|config|/)`
 	// Comware / VRP: restoring, choosing the startup config or image,
 	// the boot loader, fixdisk.
 	eraseComware = `restore\s|startup\s+(saved-configuration|system-software)(\s|$)|boot-loader\s|fixdisk(\s|$)`
 	// FortiGate: "purge" (a whole table), log deletion, config reload.
-	eraseFortiOS = `purge(\s|$)|exe(c(ute)?)?\s+(formatlogdisk(\s|$)|erase(\s|$)|log\s+delete|cfg\s+reload(\s|$))`
+	// "execute erase-disk" / "execute disk format" (review 2026-12-10).
+	eraseFortiOS = `purge(\s|$)|exe(c(ute)?)?\s+(formatlogdisk(\s|$)|erase(\s|$)|erase-disk(\s|$)|disk\s+format(\s|$)|log\s+delete|cfg\s+reload(\s|$))`
 	// Linux: disks, file systems, moving files, cron, accounts.
 	eraseLinux = `dd\s|mkfs(\s|\.|$)|wipefs(\s|$)|shred\s|fdisk\s|parted(\s|$)|mv\s|truncate\s|crontab\s+-r(\s|$)|userdel\s`
 
@@ -105,10 +110,11 @@ const (
 	// "running-config" (the full-form backup "copy running-config tftp:"
 	// passes: a copy is a change only by its destination), ASA "write
 	// standby", Yamaha "copy config", FortiGate backup / restore / cfg save.
-	writeCommon = `wr(i(te?)?)?(\s+me(m(o(ry?)?)?)?)?$|(write\s+file|write\s+standby|save(\s|$)|copy\s+\S+\s+(startup|running)-config|copy\s+config)(\s|$)|exe(c(ute)?)?\s+(backup|restore|cfg\s+save)(\s|$)`
+	writeCommon = `wr(i(te?)?)?(\s+me(m(o(ry?)?)?)?)?$|(write\s+file|write\s+standby|save|copy\s+\S+\s+(startup|running)-config|copy\s+config)(\s|$)|exe(c(ute)?)?\s+(backup|restore|cfg\s+save)(\s|$)`
 	// A copy INTO the startup / running config (any prefix: "copy run
 	// sta") or onto device storage (overwriting a boot image).
-	writeCopy = `cop(y)?\s+\S+\s+(st(a(r(t)?)?)?|ru(n)?|nvram:|system:|(boot|sup-boot|usb)?flash\d*:|disk\d*:|slot\d*:|bootdisk:)|archive\s+(download-sw|upload-sw|tar\s+/x)`
+	// Junos "file copy" / "file rename" (review 2026-12-10).
+	writeCopy = `file\s+(copy|rename)\s|cop(y)?\s+\S+\s+(st(a(r(t)?)?)?|ru(n)?|nvram:|system:|(boot|sup-boot|usb)?flash\d*:|disk\d*:|slot\d*:|bootdisk:)|archive\s+(download-sw|upload-sw|tar\s+/x)`
 	// Linux "tee FILE" as a command of its own: "… | sudo tee /etc/hosts"
 	// (the "| tee" without sudo is reRedirect's).
 	writeLinux = `tee\s`
@@ -118,7 +124,10 @@ const (
 	// IOS-style config commands: no / interface / ip route / vlan / …,
 	// install / upgrade, "default interface", "debug all", NX-OS
 	// "feature", the service-disrupting clears (BGP, OSPF, ASA xlate).
-	changeCisco = `no\s+\S|interface\s+\S|set\s+\S|unset\s+\S|ip\s+(route|address)\s|vlan\s+\d|hostname\s+\S|username\s+\S|enable\s+(secret|password)\s|router\s+\S|access-list\s|ip\s+access-list\s|crypto\s|line\s+(vty|con)|boot\s+system|license\s+\S|install\s|upgrade\s|request\s+system\s+software|request\s+platform\s+software\s+package\s+install|feature\s+\S|debug\s+all(\s|$)|clear\s+(ip\s+bgp|ip\s+ospf\s+process|xlate)(\s|$)`
+	changeCisco = `no\s+\S|interface\s+\S|set\s+\S|unset\s+\S|ip\s+(route|address)\s|vlan\s+\d|hostname\s+\S|username\s+\S|enable\s+(secret|password)\s|router\s+\S|access-list\s|ip\s+access-list\s|crypto\s|line\s+(vty|con)|boot\s+system|license\s+\S|install\s|upgrade\s|request\s+system\s+software|request\s+platform\s+software\s+package\s+install|feature\s+\S|debug\s+all(\s|$)|clear\s+(ip\s+bgp|ip\s+ospf\s+process|xlate)(\s|$)|` +
+		// More clears that drop neighbours, tunnels, translations or
+		// sessions (PAN-OS "clear session all") — review 2026-12-10.
+		`clear\s+(bgp|crypto\s+(sa|session)|ip\s+eigrp\s+(\d+\s+)?neighbors|ip\s+nat\s+translation|line|session\s+all)(\s|$)`
 	// Comware / VRP: "undo …" (the "no"), sysname, static routes, "vlan
 	// batch".
 	changeComware = `undo\s+\S|sysname\s|ip\s+route-static\s|vlan\s+batch(\s|$)`
@@ -127,7 +136,10 @@ const (
 	// Yamaha RTX has no configuration mode: every setting is a command of
 	// its own. Addresses and filters of lan / pp / tunnel / wan, the pp
 	// and tunnel selectors, NAT, DHCP, VLAN, passwords, firmware update.
-	changeYamaha = `ip\s+(lan|pp|tunnel|wan)\d*\s|pp\s+(select|disable|enable)(\s|$)|tunnel\s+(select|enable|disable)(\s|$)|ip\s+filter\s|nat\s+descriptor\s|dhcp\s+(scope|service)(\s|$)|vlan\s+lan\d|login\s+password(\s|$)|administrator\s+password(\s|$)|http\s+revision-up(\s|$)`
+	changeYamaha = `ip\s+(lan|pp|tunnel|wan)\d*\s|pp\s+(select|disable|enable)(\s|$)|tunnel\s+(select|enable|disable)(\s|$)|ip\s+filter\s|nat\s+descriptor\s|dhcp\s+(scope|service)(\s|$)|vlan\s+lan\d|login\s+password(\s|$)|administrator\s+password(\s|$)|http\s+revision-up(\s|$)|` +
+		// IPv6 routes, the telnet / ssh servers, login users, SNMP
+		// communities, cutting a peer or an SA (review 2026-12-10).
+		`ipv6\s+route\s|(telnetd|sshd)\s+service\s|login\s+user\s|snmp(v1|v2c)?\s+community\s|disconnect\s+(pp|\d+)(\s|$)|ipsec\s+sa\s+delete(\s|$)`
 	// AlliedWare Plus boot config, Extreme "disable port", VyOS images.
 	changeOthers = `boot\s+config-file(\s|$)|disable\s+port(\s|$)|add\s+system\s+image(\s|$)`
 	// Linux: services, interfaces and addresses, firewalls, processes,
@@ -160,15 +172,77 @@ var reRedirect = regexp.MustCompile(`\s>{1,2}\s|\|\s*tee\s`)
 // reDevNull is output thrown away, which writes nothing.
 var reDevNull = regexp.MustCompile(`\s[12]?>{1,2}\s*/dev/null`)
 
+// reDevNullAny is reDevNull without the blank in front ("ls>/dev/null"),
+// for tightRedirect.
+var reDevNullAny = regexp.MustCompile(`[12]?>{1,2}\s*/dev/null`)
+
+// reCiscoRedirect is IOS's output filter that writes the output into a
+// file ("| redirect", "| append"; "| tee" is reRedirect's) — only into the
+// startup or running config or the NVRAM / system file systems: a copy of
+// "show tech" onto flash stays a read (review 2026-12-10), and so does a
+// backup whose file name only mentions the config ("redirect
+// tftp://…/lab-sw1-running-config.txt": the destination's start decides).
+var reCiscoRedirect = regexp.MustCompile(`(?i)\|\s*(redirect|append)\s+((nvram|system):|(startup|running)-config(\s|$))`)
+
+// tightRedirect is a redirection written without the blanks reRedirect
+// wants (review 2026-12-10): "echo x >/etc/hosts", "echo x 1>f", "cat
+// a>>b". Only before the first "|" (what follows is a device's output
+// filter: "show ip bgp | include *>") and outside quotes ("awk '$1>5'").
+// A single ">" right after a word is left alone: that is a prompt
+// ("lab-sw1>show version"), not a redirection. "2>&1" writes nothing.
+func tightRedirect(text string) bool {
+	t := reDevNullAny.ReplaceAllString(text, "")
+	var quote byte
+	for i := 0; i < len(t); i++ {
+		b := t[i]
+		switch {
+		case quote != 0:
+			if b == quote {
+				quote = 0
+			}
+			continue
+		case b == '\'' || b == '"':
+			quote = b
+			continue
+		case b == '|':
+			return false
+		case b != '>' || (i > 0 && t[i-1] == '>'):
+			continue
+		}
+		n := 1
+		if i+1 < len(t) && t[i+1] == '>' {
+			n = 2
+		}
+		rest := strings.TrimLeft(t[i+n:], " \t")
+		if rest == "" || strings.ContainsRune("&|;<>=", rune(rest[0])) {
+			continue
+		}
+		before := i - 1
+		if before >= 0 && (t[before] == '1' || t[before] == '2') && (before == 0 || t[before-1] == ' ' || t[before-1] == '\t') {
+			before-- // a descriptor ("1>f")
+		}
+		switch {
+		case before < 0:
+		case t[before] == ' ' || t[before] == '\t':
+			return true
+		case n == 2 && !strings.ContainsRune("-=<", rune(t[before])):
+			return true
+		}
+	}
+	return false
+}
+
 // reads are commands the rules would flag but that only read or only
 // change the session: Comware / VRP / VyOS "reset counters" / "reset arp" /
 // "reset logbuffer" / "reset ip bgp" (exec-level, not the saved config),
 // the pager-off lines a set may spell out ("set cli screen-length 0",
 // "set terminal length 0", "set console page 0", "set terminal pager
 // disable", Aruba "no page"), Linux "ip route show" and its kin, "reload
-// cancel", "shutdown -c" (the cancel). A pager-off line must never warn:
+// cancel", "shutdown -c" (the cancel), Junos "file copy" to a URL (a
+// backup sent away, as IOS's "copy running-config tftp:"; review
+// 2026-12-10). A pager-off line must never warn:
 // it is the line every set is told to start with.
-var reads = regexp.MustCompile(`(?i)^(?:reset\s+(counters|arp|logbuffer|ip\s+bgp)(\s|$)|set\s+(cli|terminal)\s|set\s+console\s+page(\s|$)|no\s+page$|ip\s+route\s+(show|list|get)(\s|$)|reload\s+cancel$|shutdown\s+-c(\s|$))`)
+var reads = regexp.MustCompile(`(?i)^(?:reset\s+(counters|arp|logbuffer|ip\s+bgp)(\s|$)|set\s+(cli|terminal)\s|set\s+console\s+page(\s|$)|no\s+page$|ip\s+route\s+(show|list|get)(\s|$)|reload\s+cancel$|shutdown\s+-c(\s|$)|file\s+copy\s+\S+\s+\S*://)`)
 
 // rePrefix is what only changes who runs the command, not what it does:
 // "do " (IOS: an exec command from config mode), Junos / VyOS "run ",
@@ -205,33 +279,112 @@ func Check(cmds []string) []Hit {
 
 // pieces is what a command line types as separate commands: the line
 // itself, or — with key tokens — the text before each {enter} (and after
-// the last), control characters removed.
+// the last), control characters removed. Then the same text cut at each
+// control key too ({ctrl+u} wipes the line typed so far, {ctrl+c} /
+// {ctrl+z} leave it): "show clock{ctrl+u}reload{enter}" types "reload"
+// (review 2026-12-10 A-2). {tab} completes a word, so it cuts nothing.
+// The first list is checked first, so a line flagged before keeps its
+// reason.
+//
+// Two keys leave a piece that is not what the device reads, so the line is
+// read a third time, as typed with them — added to the pieces above, none
+// taken away (review 2026-12-10, sixth):
+//
+//   - {esc} followed by "[A" is the up arrow, not the text "[A": the rest
+//     of such a sequence ("[", digits or ";" if any, then a letter or "~")
+//     is dropped from the piece it starts ("show clock{esc}[Areload");
+//   - {ctrl+h} (backspace) erases the character before it and the typing
+//     goes on: "relx{ctrl+h}oad" types "reload".
 func pieces(text string) []string {
 	segs, ok := model.KeySegments(text)
 	if !ok {
 		return []string{text}
 	}
+	return append(cutPieces(segs), editedPieces(segs)...)
+}
+
+// editedPieces is the text cut at every control key (as the second list
+// of cutPieces), with the rest of an escape sequence left out and a backspace
+// erasing the character before it. nil for a line with neither key.
+func editedPieces(segs []model.KeySeg) []string {
 	var out []string
-	var cur strings.Builder
+	var cur []rune
+	found := false
 	flush := func() {
-		if p := strings.TrimSpace(cur.String()); p != "" {
+		if p := strings.TrimSpace(string(cur)); p != "" {
 			out = append(out, p)
 		}
-		cur.Reset()
+		cur = cur[:0]
 	}
 	for _, sg := range segs {
-		switch sg.Kind {
-		case model.KeySegText:
-			for _, r := range sg.Text {
-				if r >= 0x20 && r != 0x7f {
-					cur.WriteRune(r)
-				}
-			}
-		default: // Enter or a break: the line typed so far is a command
+		if sg.Kind != model.KeySegText {
 			flush()
+			continue
+		}
+		rs := []rune(sg.Text)
+		for i := 0; i < len(rs); i++ {
+			r := rs[i]
+			switch {
+			case r == 0x08 || r == 0x7f:
+				found = true
+				if len(cur) > 0 {
+					cur = cur[:len(cur)-1]
+				}
+			case r == 0x1b:
+				flush()
+				if j := i + 1; j < len(rs) && rs[j] == '[' {
+					j++
+					for j < len(rs) && (rs[j] >= '0' && rs[j] <= '9' || rs[j] == ';') {
+						j++
+					}
+					if j < len(rs) && (rs[j] >= 'A' && rs[j] <= 'Z' || rs[j] >= 'a' && rs[j] <= 'z' || rs[j] == '~') {
+						found = true
+						i = j
+					}
+				}
+			case r >= 0x20:
+				cur = append(cur, r)
+			case r != '\t':
+				flush()
+			}
 		}
 	}
 	flush()
+	if !found {
+		return nil
+	}
+	return out
+}
+
+// cutPieces is the two lists pieces describes first: the text before each
+// {enter}, then the same text cut at each control key too.
+func cutPieces(segs []model.KeySeg) []string {
+	var out []string
+	for _, cut := range []bool{false, true} {
+		var cur strings.Builder
+		flush := func() {
+			if p := strings.TrimSpace(cur.String()); p != "" {
+				out = append(out, p)
+			}
+			cur.Reset()
+		}
+		for _, sg := range segs {
+			switch sg.Kind {
+			case model.KeySegText:
+				for _, r := range sg.Text {
+					switch {
+					case r >= 0x20 && r != 0x7f:
+						cur.WriteRune(r)
+					case cut && r != '\t':
+						flush()
+					}
+				}
+			default: // Enter or a break: the line typed so far is a command
+				flush()
+			}
+		}
+		flush()
+	}
 	return out
 }
 
@@ -536,6 +689,9 @@ func checkProbe(probe string) string {
 		}
 	}
 	if reRedirect.MatchString(reDevNull.ReplaceAllString(probe, "")) {
+		return ReasonWrite
+	}
+	if tightRedirect(probe) || reCiscoRedirect.MatchString(probe) {
 		return ReasonWrite
 	}
 	return ""

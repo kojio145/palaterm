@@ -3,8 +3,10 @@ package main
 // 最新版の確認: the 管理 tab's page asks GitHub for the newest public release
 // of PalaTerm, and on request downloads its PalaTerm.exe into the folder
 // PalaTerm.exe runs from (the Downloads folder when that one cannot be
-// written to). Nothing is sent or fetched until a button is pressed;
-// the running exe is never replaced (the user swaps it after closing).
+// written to). Nothing is sent or fetched until a button is pressed.
+// Since v1.10.13 the download can take the running exe's place on request
+// (入れ替えて起動し直す, update_swap.go: the running exe goes to old\);
+// nothing is replaced without that press.
 
 import (
 	"context"

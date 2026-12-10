@@ -1337,7 +1337,7 @@ func (a *App) startScheduled(job schedJob) error {
 		a.mu.Unlock()
 		return errSchedGone
 	}
-	if a.runActive {
+	if a.runActive || a.swapping { // swapping: PalaTerm is about to restart
 		a.mu.Unlock()
 		return errBatchBusy
 	}

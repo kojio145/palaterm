@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// 入れ替えて起動し直す (v1.10.13; ConfigChief's spec 14.11.1): the running
+// 入れ替えて起動し直す (v1.10.13): the running
 // exe goes to old\PalaTerm-v<今の版>.exe and the exe downloaded in this run
 // into its folder takes the name the running one had (PalaTerm.exe: the
 // taskbar pin, the shortcuts and the WebView2 settings, kept per exe name
@@ -37,6 +37,10 @@ import (
 // once this process has ended. The waiter is the old version itself, so
 // the new version needs nothing of its own for it. Nothing here talks to
 // the network.
+
+// errSwapping refuses a batch started by hand while 入れ替えて起動し直す is
+// under way (App.swapping).
+var errSwapping = errors.New("新しい版への入れ替え中のため、一括実行を始められません")
 
 // updateOldDir is the folder, beside the running exe, the replaced exe goes to.
 const updateOldDir = "old"
@@ -197,6 +201,19 @@ func (w *swapped) commit() {
 	}
 }
 
+// dropAside removes the copy set aside in old\ when undo stops with the
+// running exe still at kept: that copy is of the same version (the name
+// says so) and kept holds one, so ".prev" was only left over (review
+// 2026-12-10).
+func (w *swapped) dropAside() {
+	if w.aside == "" {
+		return
+	}
+	if fi, err := os.Stat(w.kept); err == nil && !fi.IsDir() {
+		_ = os.Remove(w.aside)
+	}
+}
+
 // undo puts the files back as they were before swapExe: each step is tried
 // even when one before it failed, and the error says what is left to do.
 func (w *swapped) undo() error {
@@ -210,11 +227,13 @@ func (w *swapped) undo() error {
 		if _, err := os.Stat(w.was); err == nil {
 			// The new exe still holds the running one's name: it stays.
 			left = append(left, fmt.Sprintf("新しい版は %s に置いたままです（今の版は %s にあります）", w.was, w.kept))
+			w.dropAside()
 			return errors.New(strings.Join(left, "。"))
 		}
 	}
 	if err := os.Rename(w.kept, w.was); err != nil {
 		left = append(left, fmt.Sprintf("今の exe を戻せません（%v）。%s を %s に戻してください", err, w.kept, w.was))
+		w.dropAside()
 	} else if w.aside != "" {
 		_ = os.Rename(w.aside, w.kept)
 	} else {
@@ -255,12 +274,27 @@ func (a *App) SwapUpdateAndRestart() (err error) {
 			err = errors.New(msg)
 		}
 	}()
+	// The batch slot is checked and the swap marked under one a.mu: a 予約
+	// that came due between the press and the quit used to start and be
+	// cut short by it (review 2026-12-10). Cleared again when the swap does
+	// not go through.
 	a.mu.Lock()
 	busy := a.runActive
+	if !busy {
+		a.swapping = true
+	}
 	a.mu.Unlock()
 	if busy {
 		return errors.New("一括実行中は入れ替えられません。実行が終わってから押してください")
 	}
+	swapped := false
+	defer func() {
+		if !swapped {
+			a.mu.Lock()
+			a.swapping = false
+			a.mu.Unlock()
+		}
+	}()
 	lastUpdate.Lock()
 	p, sum := lastUpdate.path, lastUpdate.sha
 	lastUpdate.Unlock()
@@ -279,6 +313,7 @@ func (a *App) SwapUpdateAndRestart() (err error) {
 		return fmt.Errorf("新しい版を起動する準備ができませんでした（%v）。今の版のまま続けます", err)
 	}
 	sw.commit()
+	swapped = true
 	// The waiter starts the new window from the background: let it come to
 	// the front (this window has the foreground now).
 	const asfwAny = ^uintptr(0)
@@ -349,6 +384,50 @@ func runRelaunch(pidArg, newExe, lang string) {
 		return
 	}
 	_ = cmd.Process.Release()
+}
+
+// replacedExeHome is, for an exe run from the folder old a swap moved it to
+// (old\PalaTerm-v<版>.exe opened by hand, when the new version would not
+// start), the folder its data is in: the parent, when old\ holds no vault
+// and the parent's data\ does. "" otherwise — any other folder, or an old\
+// that has a vault of its own (a PalaTerm the user keeps in a folder of
+// that name). Started there, PalaTerm took old\ for its own folder and
+// showed the new-vault screen, as if the data were gone (review
+// 2026-12-10).
+func replacedExeHome(exeFolder string) string {
+	if !strings.EqualFold(filepath.Base(exeFolder), updateOldDir) {
+		return ""
+	}
+	vaultIn := func(dir string) bool {
+		fi, err := os.Stat(filepath.Join(dir, "data", "palaterm_vault.enc"))
+		return err == nil && !fi.IsDir()
+	}
+	parent := filepath.Dir(exeFolder)
+	if vaultIn(exeFolder) || !vaultIn(parent) {
+		return ""
+	}
+	return parent
+}
+
+// startedFromOldDir stops the main window of an exe run from old\ (see
+// replacedExeHome) with a message, before anything is created there. The
+// waiter (--relaunch) never comes here: main runs it first, and it opens
+// no vault.
+func startedFromOldDir() bool {
+	home := replacedExeHome(exeDir())
+	if home == "" {
+		return false
+	}
+	msg := winWord(
+		"この PalaTerm は、新しい版に入れ替えたときに移した古い版です（"+exeDir()+"）。データ（保管庫）は元のフォルダにあります。\n\n"+
+			"この exe を元のフォルダ（"+home+"）に戻してから起動してください。",
+		"This PalaTerm is the old version moved aside when it was replaced by the new one ("+exeDir()+"). The data (vault) is in the original folder.\n\n"+
+			"Move this exe back to the original folder ("+home+"), then start it.")
+	title, _ := syscall.UTF16PtrFromString("PalaTerm")
+	text, _ := syscall.UTF16PtrFromString(msg)
+	const mbIconWarning = 0x30
+	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(text)), uintptr(unsafe.Pointer(title)), mbIconWarning)
+	return true
 }
 
 // relaunchSay shows the waiter's message (it has no window of its own).

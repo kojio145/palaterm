@@ -93,25 +93,39 @@ var (
 
 // setClipboardText puts s on the clipboard (the menu's URL をコピー; the
 // page's navigator.clipboard needs a secure context an http GUI lacks).
-func setClipboardText(hwnd windows.HWND, s string) {
+// It reports whether the text is on the clipboard now: the title said
+// "copied" when it was not, and the next paste was whatever had been copied
+// before (review 2026-12-10).
+func setClipboardText(hwnd windows.HWND, s string) bool {
 	u, err := windows.UTF16FromString(s)
 	if err != nil {
-		return
+		return false
 	}
-	if r, _, _ := procOpenClipboard.Call(uintptr(hwnd)); r == 0 {
-		return
+	// Only one program holds the clipboard at a time (a clipboard manager
+	// looking at the last copy, a remote-desktop client syncing it): a
+	// refused open is tried again for about 50 ms.
+	opened := false
+	for i := 0; i < 6 && !opened; i++ {
+		if i > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		r, _, _ := procOpenClipboard.Call(uintptr(hwnd))
+		opened = r != 0
+	}
+	if !opened {
+		return false
 	}
 	defer procCloseClipboard.Call()
 	procEmptyClipboard.Call()
 	n := uintptr(len(u) * 2)
 	h, _, _ := procGlobalAlloc.Call(gmemMoveable, n)
 	if h == 0 {
-		return
+		return false
 	}
 	p, _, _ := procGlobalLock.Call(h)
 	if p == 0 {
 		procGlobalFree.Call(h) // not handed to the clipboard: still ours
-		return
+		return false
 	}
 	// p is memory the system handed out, reinterpreted in place (not a
 	// converted Go pointer), as comCall does.
@@ -122,7 +136,9 @@ func setClipboardText(hwnd windows.HWND, s string) {
 	// free (review 2026-11-23).
 	if r, _, _ := procSetClipboardData.Call(cfUnicodeText, h); r == 0 {
 		procGlobalFree.Call(h)
+		return false
 	}
+	return true
 }
 
 func u16(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
@@ -496,6 +512,17 @@ const (
 var iidICoreWebView2_14 = windows.GUID{Data1: 0x6daa4f10, Data2: 0x4a90, Data3: 0x4753, Data4: [8]byte{0x88, 0x98, 0x77, 0xc5, 0xdf, 0x53, 0x41, 0x65}}
 
 // comCall calls method slot of the COM object at this.
+//
+// uintptrescapes: the callers pass the address of a local for the method to
+// fill in (uintptr(unsafe.Pointer(&x)), written in the call's arguments).
+// To an ordinary function that is a number: x stays on the goroutine's
+// stack, and a stack that grows during the call (comCall's own append, a
+// callback WebView2 makes back into Go) moves x while the method still
+// writes to the old place. With the directive such an x is allocated on
+// the heap and kept alive for the call, as for syscall's LazyProc.Call
+// (review 2026-12-10).
+//
+//go:uintptrescapes
 func comCall(this uintptr, slot int, args ...uintptr) uintptr {
 	// this is a COM pointer from outside Go's heap: reinterpreted in place,
 	// not converted, so vet's uintptr→Pointer rule does not apply.
@@ -822,7 +849,11 @@ func (w *guiWin) wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			// Without the query and fragment: older GUIs carry the session
 			// in them, and a pasted URL would carry the session along.
 			if s, stripped := bareURL(w.source()); s != "" {
-				setClipboardText(w.hwnd, s)
+				// Not copied (the clipboard is held by another program):
+				// the title must not say it was.
+				if !setClipboardText(w.hwnd, s) {
+					break
+				}
 				if stripped {
 					w.title(winWord("URL をコピーしました（? 以降は除きました）", "URL copied (without the part after ?)"))
 				} else {
@@ -830,8 +861,7 @@ func (w *guiWin) wndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 				}
 			}
 		case menuCopyUser:
-			if w.cfg.User != "" {
-				setClipboardText(w.hwnd, w.cfg.User)
+			if w.cfg.User != "" && setClipboardText(w.hwnd, w.cfg.User) {
 				w.title(winWord("ユーザー名をコピーしました", "username copied"))
 			}
 		case menuBrowser:

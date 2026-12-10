@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -111,6 +112,11 @@ func startExplorer(args ...string) error {
 // line is given as it is, not as arguments Go would quote.
 func showInExplorer(path string) error {
 	const createBreakawayFromJob = 0x01000000
+	if strings.Contains(path, `"`) {
+		// No file name on Windows has one, and inside the quotes below it
+		// would end them and start an argument of its own.
+		return errors.New("invalid path")
+	}
 	line := `explorer.exe /select,"` + path + `"`
 	cmd := exec.Command("explorer")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createBreakawayFromJob, CmdLine: line}

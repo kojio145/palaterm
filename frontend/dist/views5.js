@@ -264,8 +264,10 @@ async function openGrid(scope) {
     // Rows were not moved in the draft: the devices stand as they are
     // stored now (their order may have been changed elsewhere since), each
     // in a slot of theirs, the new rows staying where they are. The table
-    // then opens with no order to save.
-    if (!draft.moved) {
+    // then opens with no order to save. A draft from before v1.10.14 (no
+    // "ordered") may hold moves made before "moved" was kept: its order
+    // stays (review 2026-12-10 B).
+    if (!draft.moved && draft.ordered) {
       const at = new Map(fresh.map((r, i) => [r.id, i]));
       const stored = rows.filter(r => r.id && at.has(r.id)).sort((a, b) => at.get(a.id) - at.get(b.id));
       let k = 0;
@@ -367,13 +369,17 @@ function gridView() {
     // is: a row edited afterwards stays where it is, so Enter / Tab go on in
     // the same row instead of following it to its new place. Rows filled in
     // since (the empty rows at the bottom, a paste past the end) follow the
-    // sorted ones in table order, so they stay where they were typed; the
-    // empty rows stay at the bottom. Inserting rows in the middle waits until
-    // the sort is kept or cleared (gridNotSorted).
+    // sorted ones in table order, so they stay where they were typed. The
+    // rows empty when sorting was chosen have no rank (gridResort) and so
+    // stand at the bottom; a row emptied or filled in afterwards does not
+    // move either — the cursor is held by position (G.sel), and a row that
+    // moved under it sent the next keystroke into another row. Inserting
+    // rows in the middle waits until the sort is kept or cleared
+    // (gridNotSorted).
     if (!G.sortRank) gridResort();
     const big = G.sortRank.size;
     const rank = i => { const x = G.sortRank.get(G.rows[i].uid); return x !== undefined ? x : big + i; };
-    idx.sort((a, b) => (gridIsBlank(G.rows[a]) - gridIsBlank(G.rows[b])) || rank(a) - rank(b));
+    idx.sort((a, b) => rank(a) - rank(b));
   }
   G.view = idx;
 }
@@ -1385,6 +1391,13 @@ function gridAddRow() {
   let i = G.rows.length;
   while (i > 0 && gridIsBlank(G.rows[i - 1])) i--;
   if (i >= G.rows.length) { gridMutate(() => G.rows.push(gridNewRow())); }
+  if (G.sort.key) {
+    // Sorted, a row emptied since stays where it is (gridView): the row to
+    // type in is the first of the empty ones at the bottom of what shows.
+    let v = G.view.length;
+    while (v > 0 && gridIsBlank(G.rows[G.view[v - 1]])) v--;
+    if (v < G.view.length) { gridSelect(v, 0); gridBeginEdit(null); return; }
+  }
   const row = G.rows[i];
   const r = G.view.findIndex(x => G.rows[x] === row);
   gridSelect(r, 0);
@@ -1623,6 +1636,13 @@ async function gridSaveRun() {
     // Moved, but the devices are stored in this very order already (set
     // elsewhere meanwhile): nothing to write.
     if (moved && !gridChangeCount() && !parts.length) { G.order0 = G.rows.filter(r => r.id).map(r => r.id); gridStatus(); toast(t("保存する変更はありません"), "ok"); return; }
+    // Every conflict answered 「他の画面での変更を残す」 leaves nothing to
+    // write: said, instead of asking about an empty list.
+    if (!parts.length && !gridChangeCount()) { toast(t("保存する変更はありません"), "ok"); return; }
+    // Only rows deleted here that are gone elsewhere too (rep.deleted does
+    // not count them): the question names them, and the save takes them
+    // off the table's list of deletions.
+    if (!parts.length && G.deleted.length) parts.push(t("削除 {n} 台", { n: G.deleted.length }));
     if (!(await uiConfirm({ title: t("表の変更を保存"), message: esc(t("{list} を保存しますか？", { list: parts.join(t("・")) })), okLabel: t("保存する"), danger: !!rep.deleted }))) return;
   }
   rep = await App().ApplyGrid({ scope: G.scope, rows: gridPayloadRows(), deleted: G.deleted, mode, overwrite: over, moved });

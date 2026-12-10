@@ -42,8 +42,8 @@ async function bootDiffWindow() {
       <button class="btn sm" id="dw-font-dec" data-tip="${esc(t("文字を小さく（Ctrl+-）"))}">A−</button>
       <button class="btn sm" id="dw-font-inc" data-tip="${esc(t("文字を大きく（Ctrl++）"))}">A+</button>
       <button class="btn sm" id="dw-find" data-tip="${esc(t("検索（Ctrl+F）"))}">${esc(t("検索"))}</button>
-      <button class="btn sm" id="dw-cmd-back" data-tip="${esc(t("B の機器を A の設定に戻すコマンドを差分から作って右に表示します（コピー用。実行はしません）"))}">${esc(t("戻す"))}</button>
-      <button class="btn sm" id="dw-cmd-fwd" data-tip="${esc(t("A の機器を B と同じにするコマンドを差分から作って右に表示します（コピー用。実行はしません）"))}">${esc(t("揃える"))}</button>
+      <button class="btn sm" id="dw-cmd-back" data-tip="${esc(t("B の機器を A の設定に戻すコマンドを、両方のログの設定（show running-config 等）全体を比べて作り、右に表示します（画面の範囲・セクションの選択とは関係ありません。コピー用。実行はしません）"))}">${esc(t("戻す"))}</button>
+      <button class="btn sm" id="dw-cmd-fwd" data-tip="${esc(t("A の機器を B と同じにするコマンドを、両方のログの設定（show running-config 等）全体を比べて作り、右に表示します（画面の範囲・セクションの選択とは関係ありません。コピー用。実行はしません）"))}">${esc(t("揃える"))}</button>
     </div>
     <div style="display:flex;align-items:center;gap:10px;padding:4px 12px;border-bottom:1px solid var(--border);flex-wrap:wrap;font-size:12px;color:#c7d0dc">
       <label style="display:flex;align-items:center;gap:5px;white-space:nowrap">${esc(t("範囲"))}

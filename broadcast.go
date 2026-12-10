@@ -38,6 +38,7 @@ import (
 //	main → child  "BCOFF"                           turn 同時入力 off (LeaveAllBroadcast)
 //	main → child  "PLACE <l,t,r,b>"                 where to sit (physical pixels)
 //	child → main  "PALATERM focus"                  this window became the active one
+//	child → main  "PALATERM pin-hostkey <b64> <b64>" a host key first seen there (A-3)
 //	main → child  "SPAREOFF"                        drop the spare paste window (another
 //	                                                terminal window is in use)
 //
@@ -369,6 +370,10 @@ func (a *App) termLine(cmd *exec.Cmd, line string) {
 	switch {
 	case strings.HasPrefix(line, termEventClearHostKey+" "):
 		_ = a.ClearHostKeys(strings.TrimSpace(strings.TrimPrefix(line, termEventClearHostKey+" ")))
+	case strings.HasPrefix(line, termEventPinHostKey+" "):
+		if addr, fp, ok := parseChildPinLine(strings.TrimPrefix(line, termEventPinHostKey+" ")); ok {
+			a.pinChildHostKey(addr, fp)
+		}
 	case strings.HasPrefix(line, termEventBcast+" "):
 		data := strings.TrimSpace(strings.TrimPrefix(line, termEventBcast+" "))
 		a.relayInput(cmd, data)

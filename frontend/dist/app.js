@@ -5,7 +5,7 @@
 const App = () => window.go.main.App;
 const rt = () => window.runtime;
 
-const APP_VERSION = "1.10.13";
+const APP_VERSION = "1.10.14";
 const APP_AUTHOR = "KJO";
 
 // ---- small helpers ----
@@ -468,8 +468,11 @@ function keepApply(oParent, nParent, pairs) {
 // same list with the same choice is left alone, so an open list stays open.
 function syncSelect(o, n) {
   const sig = s => [...s.options].map(x => [x.value, x.text, x.disabled ? 1 : 0].join("\n")).join("\0");
+  // The new choice is read first: once its options have moved over, n has
+  // none left and reads "" — which left the kept box showing nothing.
+  const v = n.value;
   if (sig(o) !== sig(n)) o.replaceChildren(...n.childNodes);
-  if (o.value !== n.value) o.value = n.value;
+  if (o.value !== v) o.value = v;
 }
 // keep: [{o, find, inner}] — o is the node in root, find(fragment) its
 // counterpart in the new HTML.

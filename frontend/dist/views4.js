@@ -9,17 +9,23 @@ let schedRenderTimer = 0;
 // The 予約 editor's option for a command set that was deleted since.
 const SC_SET_GONE = "__gone__";
 
+// t() in the given language ("ja", else English), whatever the screen shows.
+function tLang(lang, s, vars) {
+  const out = lang === "ja" ? s : (I18N_EN[s] !== undefined ? I18N_EN[s] : s);
+  return vars ? out.replace(/\{(\w+)\}/g, (m, k) => Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : m) : out;
+}
+
 function fmtSchedTime(iso) { return iso ? fmtRunTime(iso) : ""; }
 
 // An interval slot's period in seconds (everyHours is the v1.6.0–1 form).
 function slotPeriodSec(s) { return s.everySeconds || (s.everyHours || 0) * 3600; }
-function fmtPeriod(sec) {
+function fmtPeriod(sec, t = globalThis.t) {
   if (sec && sec % 3600 === 0) return t("{n}時間", { n: sec / 3600 });
   if (sec && sec % 60 === 0) return t("{n}分", { n: sec / 60 });
   return t("{n}秒", { n: sec });
 }
 
-function slotLabel(s) {
+function slotLabel(s, t = globalThis.t) {
   const tm = s.time || "";
   if (s.kind === "once") return t("1回 {d} {t}", { d: s.date || "", t: tm });
   if (s.kind === "daily") return t("毎日 {t}", { t: tm });
@@ -27,8 +33,8 @@ function slotLabel(s) {
   if (s.kind === "interval") {
     const c = s.count ? t("{n}回", { n: s.count }) : s.until ? t("{u} まで", { u: s.until }) : t("止めるまで");
     // startNow: in the save confirmation, before the start time is taken.
-    if (s.startNow) return t("{p}おき・{c}（保存したらすぐ開始）", { p: fmtPeriod(slotPeriodSec(s)), c });
-    return t("{p}おき・{c}（{d} {t} から）", { p: fmtPeriod(slotPeriodSec(s)), c, d: s.date || "", t: tm });
+    if (s.startNow) return t("{p}おき・{c}（保存したらすぐ開始）", { p: fmtPeriod(slotPeriodSec(s), t), c });
+    return t("{p}おき・{c}（{d} {t} から）", { p: fmtPeriod(slotPeriodSec(s), t), c, d: s.date || "", t: tm });
   }
   return s.kind;
 }
@@ -138,7 +144,7 @@ function renderSchedulesView() {
   const stateWord = sc => sc.running ? t("実行中") : sc.queued ? t("順番待ち") : !sc.enabled ? t("停止中") : finished(sc) ? t("終了") : t("有効");
   const LV = "schedules", LG = "schedlog";
   const shownList = listViewApply(LV, list,
-    sc => [stateWord(sc), schedDevicesLabel(sc), schedCommandsLabel(sc), ...(sc.slots || []).map(slotLabel), nextText(sc)],
+    sc => [stateWord(sc), schedDevicesLabel(sc), schedCommandsLabel(sc), ...(sc.slots || []).map(x => slotLabel(x)), nextText(sc)],
     (sc, k) => k === "state" ? stateWord(sc) : k === "when" ? (sc.next || "~") : schedDevicesLabel(sc),
     { state: stateWord });
   const shownLog = listViewApply(LG, log,
@@ -729,12 +735,13 @@ function editSchedule(sc, prefill) {
 }
 
 // The name a schedule is listed by, made from what it does — nobody has to
-// think one up: "lab・show系・毎日 03:00:00".
-function schedAutoName(sc) {
+// think one up: "lab・show系・毎日 03:00:00". t: the words of one language
+// (schedNameFor tries both).
+function schedAutoName(sc, t = globalThis.t) {
   const g = sc.ungrouped ? t("（グループ未設定）") : sc.group;
   const cmd = sc.commands && sc.commands.length ? sc.commands[0] + (sc.commands.length > 1 ? t(" ほか") : "")
     : sc.commandSet || t("機器ごとのセット");
-  const when = (sc.slots || []).length ? slotLabel(sc.slots[0]) + (sc.slots.length > 1 ? t(" ほか") : "") : "";
+  const when = (sc.slots || []).length ? slotLabel(sc.slots[0], t) + (sc.slots.length > 1 ? t(" ほか") : "") : "";
   return [g, cmd, when].join(t("・"));
 }
 // The name to save a schedule under. A name the user has seen stays when
@@ -742,8 +749,11 @@ function schedAutoName(sc) {
 // "（2）" given below): an edit used to rename it every time. A new name
 // the list already has (two schedules of the same group, set and time)
 // gets "（2）", "（3）" … so the list and the 実行記録 tell them apart.
+// A name made in the other language (saved before a language switch) is a
+// made one too: it follows the edit (review 2026-12-10).
 function schedNameFor(obj, sc) {
-  if (sc && sc.name && sc.name !== schedAutoName(sc)) return sc.name;
+  const made = n => [t, ...["ja", "en"].map(l => (s, v) => tLang(l, s, v))].some(tr => n === schedAutoName(sc, tr));
+  if (sc && sc.name && !made(sc.name)) return sc.name;
   const base = schedAutoName(obj);
   const taken = new Set(((schedTab.data && schedTab.data.list) || []).filter(x => x.id !== obj.id).map(x => x.name));
   let name = base;

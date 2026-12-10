@@ -624,7 +624,12 @@ function liWireEdit(root) {
     liRunTest(true);
   };
   const tu = q("#li-tundo");
-  if (tu) tu.onclick = () => {
+  if (tu) tu.onclick = async () => {
+    // Undo puts the whole rule back as it was before the guess: anything
+    // entered since (the rule's name, a field chosen, a step) goes with
+    // it, so that is asked first. Untouched since, it goes back at once.
+    if (LI.tentSig !== liTentSig() && !(await uiConfirm({ title: t("仮の紐付けを元に戻す"), message: esc(t("仮の紐付けを入れたあとに変えた内容（ルール名・紐付け・加工手順など）も、入れる前の状態に戻ります。元に戻しますか？")), okLabel: t("元に戻す"), cancelLabel: t("編集に戻る"), danger: true }))) return;
+    if (!LI.tentUndo || !LI.rule) return;
     LI.rule = JSON.parse(LI.tentUndo);
     LI.tent = new Set(); LI.tentUndo = null;
     if (LI.sample) liRunTest(true); else renderListImport();
@@ -784,7 +789,7 @@ function liStepEditor(key, unit = 0, ctx = null) {
   const sample = ctx ? null : liSampleRow(unit + 1);
   let input = ctx ? (ctx.sample || "") : sample ? (sample.raw[key] || "") : "";
   const node = h(`<div>
-    <h3>${esc(t("加工手順: {f}", { f: ctx ? ctx.label : liFieldLabel(key) }))}${unit ? esc("（" + liUnitName(unit - 1) + "）") : ""}</h3>
+    <h3>${esc(t("加工手順: {f}", { f: ctx ? ctx.label : liFieldLabel(key) }))}${unit ? esc(t("（{l}）", { l: liUnitName(unit - 1) })) : ""}</h3>
     <div class="field"><label>${esc(t("元の値（見本・書き換えて試せます）"))}</label>
       <div class="row-inline" style="gap:6px"><input type="${secret ? "password" : "text"}" id="se-in" class="mono" style="flex:1" value="${esc(input)}" autocomplete="off" data-guard-skip>
       </div></div>
@@ -858,7 +863,9 @@ function liStepEditor(key, unit = 0, ctx = null) {
     if (!b) return;
     if (b.dataset.del !== undefined) steps.splice(+b.dataset.del, 1);
     else if (b.dataset.up !== undefined) { const i = +b.dataset.up; [steps[i - 1], steps[i]] = [steps[i], steps[i - 1]]; }
-    else if (b.dataset.rowadd !== undefined) steps[+b.dataset.rowadd].rows.push({ match: "equals", from: "", to: "" });
+    // A table saved with no rows comes back without the list (omitted by
+    // the backend).
+    else if (b.dataset.rowadd !== undefined) (steps[+b.dataset.rowadd].rows = steps[+b.dataset.rowadd].rows || []).push({ match: "equals", from: "", to: "" });
     else if (b.dataset.rowdel !== undefined) { const [i, j] = b.dataset.rowdel.split(":").map(Number); steps[i].rows.splice(j, 1); }
     else return;
     draw();
@@ -1060,7 +1067,7 @@ function liRenderImport(root) {
     return `<div class="li-cell"><span class="li-ck">${esc(liFieldLabel(c.key))}</span>
       <span class="li-cv">${c.secret && !gone ? esc(t("変更あり")) : `<span class="${ch ? "li-old" : "li-new"}"><span class="li-src">PalaTerm</span> ${esc(cur)}</span> <span class="li-src">/</span> <span class="${ch ? "li-new" : "li-old"}"><span class="li-src">${esc(t("ファイル"))}</span> ${esc(fil)}</span>`}</span>
       ${LI_STATE[c.state] ? `<span class="li-cs li-cs-${c.state}">${esc(t(LI_STATE[c.state]))}</span>` : c.guessed ? `<span class="li-guess">${esc(t("推測"))}</span>` : ""}
-      <select data-choice="${row.id}:${esc(c.key)}" data-guard-skip>
+      <select id="li-ch-${row.id}-${esc(c.key)}" data-choice="${row.id}:${esc(c.key)}" data-guard-skip>
         <option value="keep" ${ch ? "" : "selected"}>${esc(t("PalaTerm の値を残す"))}</option>
         <option value="file" ${ch ? "selected" : ""}>${esc(t("ファイルの値にする"))}</option></select></div>
       ${liMovesHost(c) ? `<div class="li-hostnote">${esc(t("⚠ 接続先が変わります。保存してあるパスワードで新しい接続先にログインします。別の機器になっていないか確かめてください"))}</div>` : ""}`;
@@ -1072,6 +1079,9 @@ function liRenderImport(root) {
   };
   // The group name box being typed in is kept in place (patchKeeping,
   // app.js): drawn anew, it lost the caret and cut an IME conversion off.
+  // A row's list box that has the focus is kept by its id as well
+  // (keepFocusedBox): each choice redraws the preview, and the keyboard
+  // lost its place in the table.
   patchKeeping(root, `
     <div class="page-head">
       <div><div class="page-title">${esc(t("取り込み: {f}", { f: imp.path.split(/[\\/]/).pop() }))}</div>
@@ -1119,7 +1129,7 @@ function liRenderImport(root) {
               ${liMatchNote(row) ? `<div class="li-note">${esc(liMatchNote(row))}</div>` : ""}
               ${row.note ? `<div class="li-note">${esc(row.exclusion ? liExclText(row) : terr(row.note))}</div>` : ""}
               ${(row.errors || []).map(e => `<div class="li-rerr">${esc(terr(e))}</div>`).join("")}</td>
-            <td>${excluded ? "" : `<select data-link="${row.id}" data-guard-skip>
+            <td>${excluded ? "" : `<select id="li-link-${row.id}" data-link="${row.id}" data-guard-skip>
               <option value="new" ${row.link === "new" ? "selected" : ""}>${esc(t("新しい機器として追加"))}</option>
               <option value="skip" ${row.link === "skip" ? "selected" : ""}>${esc(t("取り込まない"))}</option>
               ${linkOpts(row)}
@@ -1273,7 +1283,7 @@ function liWireImport(root) {
         await uiChoice({
           title: t("取り込めなかった行があります"),
           message: esc(t("次の {n} 行は取り込めませんでした。ファイルを直して取り込み直してください。", { n: failed.length })) + `<ul style="margin:6px 0 0;padding-left:20px;font-size:13px;max-height:40vh;overflow:auto">${failed.map(f => `<li>${esc(terr(f))}</li>`).join("")}</ul>`,
-          buttons: [{ id: "ok", label: t("閉じる"), cls: "primary" }],
+          buttons: [{ id: "ok", label: t("閉じる"), cls: "primary", esc: true }],
         });
       } else toast(msg, "ok");
       deviceView = { mode: "list", group };
@@ -1411,6 +1421,17 @@ async function liSuggest() {
   }
   LI.tentN = (sg.fields || []).length + (sg.unit || []).length;
   LI.tentUndo = snap;
+  LI.tentSig = liTentSig();
+}
+// liTentSig is the rule as text, to tell whether it was edited since the
+// guess (LI.tentSig). The empty entries liEnsureField adds when a field's
+// steps are merely opened do not count.
+function liTentSig() {
+  // An emptied box leaves its property behind as "" (a default typed and
+  // deleted): the same rule as before it was typed.
+  const tidy = fs => (fs || []).map(f => Object.fromEntries(Object.entries({ ...f, steps: f.steps || [] }).filter(([, v]) => v !== "")))
+    .filter(f => !(Object.keys(f).length === 2 && "key" in f && f.steps.length === 0));
+  return JSON.stringify({ ...LI.rule, fields: tidy(LI.rule.fields), units: (LI.rule.units || []).map(u => ({ ...u, fields: tidy(u.fields) })) });
 }
 
 // liColLetter is a header's Excel column letter ("" when the sample has

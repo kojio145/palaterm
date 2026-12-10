@@ -66,7 +66,11 @@ func openInExplorer(path string) error {
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		return startExplorer(path)
 	}
-	return startExplorer("/select,", path)
+	// The line is built by showInExplorer, with the path in quotes: as an
+	// argument of its own, a path with a comma and no space went unquoted
+	// and Explorer read it as two options — another folder opened
+	// (review 2026-12-10).
+	return showInExplorer(path)
 }
 
 // windowEnv is childEnv for a window opened by a window that may itself be
@@ -301,10 +305,18 @@ func (v *Viewer) startup(ctx context.Context) {
 
 // showLine is LINE n from the parent (the grep window, a hit in a file this
 // window already shows): the page selects and scrolls to line n (0: nothing
-// to show), and the window comes to the front.
+// to show), and the window comes to the front — out of the taskbar first
+// when it is minimised (focusOwnWindow alone left it there, and the hit
+// clicked in the grep window showed nothing, review 2026-12-10). Only then:
+// Wails restores with SW_RESTORE, which would also take a maximised window
+// back to its normal size.
 func (v *Viewer) showLine(n int) {
-	if ctx := v.cc.get(); ctx != nil && n > 0 {
+	ctx := v.cc.get()
+	if ctx != nil && n > 0 {
 		runtime.EventsEmit(ctx, "viewer:line", n)
+	}
+	if ctx != nil && runtime.WindowIsMinimised(ctx) {
+		runtime.WindowUnminimise(ctx)
 	}
 	go focusOwnWindow()
 }

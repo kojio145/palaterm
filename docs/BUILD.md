@@ -28,7 +28,7 @@ go build -modfile build/release.mod -trimpath -buildvcs=false -tags production -
 - `-H windowsgui`    : コンソールウィンドウを出さない GUI アプリにする
 - `-s -w`            : デバッグ情報を除去してサイズ削減
 
-生成物: `build/bin/PalaTerm.exe`（約 11MB、単一ファイル、インストール不要）
+生成物: `build/bin/PalaTerm.exe`（約 17MB、単一ファイル、インストール不要）
 
 ### Wails の写しでビルドする理由（v1.9.40〜）
 
@@ -71,7 +71,7 @@ go test ./...
 ```
 
 - `internal/vault`  : 暗号化・復号の往復、誤パスワード検知、平文非混入
-- `internal/profile`: 標準 17 プロファイル（件数も検査）の待ち文字列が全て正規表現として有効
+- `internal/profile`: 標準 18 プロファイル（件数も検査）の待ち文字列が全て正規表現として有効
 - `internal/runner` : インプロセス疑似 Cisco 機に対する接続→ログイン→enable→コマンド→ログ保存の E2E
 - ルート           : App 層の vault 作成・機器 CRUD・永続化・暗号化往復
 
@@ -102,5 +102,5 @@ go-winres make --in build/windows/winres.json --out rsrc --arch amd64
 
 ## コード署名（配布時）
 
-無署名 exe は初回実行時に SmartScreen 警告が出ます。OSS 向け無料署名サービス
-（SignPath）や Microsoft Store 経由（2025年に個人登録無料化）で警告を解消できます。
+公開している exe は現在、未署名です（[SignPath Foundation](https://signpath.org/) の無料コード署名を目指しています。
+[コード署名ポリシー](https://kojio145.github.io/palaterm/code-signing-policy.html)）。未署名の exe は初回実行時に SmartScreen 警告が出ることがあります。

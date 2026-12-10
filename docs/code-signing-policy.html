@@ -32,7 +32,7 @@
   <p class="tag"><a href="./">PalaTerm</a> — batch SSH / Telnet / serial login tool for network engineers (Windows, MIT License)</p>
 
   <div class="box">Free code signing provided by <a href="https://about.signpath.io/">SignPath.io</a>, certificate by <a href="https://signpath.org/">SignPath Foundation</a>.</div>
-  <p>Releases of PalaTerm are distributed only from the project's <a href="https://github.com/kojio145/palaterm/releases">GitHub Releases page</a>. A signed release contains only programs built from the source code in this repository; third-party Go modules are compiled into the executable from their published source, and no binary from another vendor is signed.</p>
+  <p>Releases of PalaTerm are distributed only from the project's <a href="https://github.com/kojio145/palaterm/releases">GitHub Releases page</a>. A signed release contains only programs built from the source code in this repository; third-party Go modules are compiled into the executable from their published source, and no binary from another vendor is signed. PalaTerm is currently unsigned: it aims to be signed through this program.</p>
 
   <h2>Team roles</h2>
   <table>
@@ -56,7 +56,9 @@
   <h2>Privacy policy</h2>
   <p>This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.</p>
   <ul>
-    <li>PalaTerm connects only to the network devices and jump hosts the user configures, over SSH, Telnet or a serial port, when the user runs a task or opens a session. It has no telemetry, no crash reporting, no update check and no advertising.</li>
+    <li>PalaTerm connects only to the network devices and jump hosts the user configures, over SSH, Telnet or a serial port (and, when the user opens a device's GUI login, to that device's web page over HTTP or HTTPS), when the user runs a task or opens a session.</li>
+    <li>The only other connection is to GitHub (this project's latest release), and only when the user presses "Check for updates" or "Download the latest" on the About page. It sends nothing but the request itself (with the User-Agent <code>PalaTerm/&lt;version&gt;</code>); no device, credential or setting is sent.</li>
+    <li>It has no telemetry, no crash reporting, no automatic update and no advertising.</li>
     <li>Device entries, credentials (in an AES-256-GCM encrypted vault) and session logs are stored only in the folder next to the executable. Details: <a href="https://github.com/kojio145/palaterm/blob/main/docs/SECURITY.md">security review record</a>.</li>
     <li>The user interface is rendered by the Microsoft Edge WebView2 Runtime that is part of Windows. That component is governed by the <a href="https://www.microsoft.com/privacy/privacystatement">Microsoft Privacy Statement</a>.</li>
   </ul>
@@ -66,7 +68,7 @@
 
   <footer>
     PalaTerm is an open-source project (MIT License) by KJO. Report security problems as described in <a href="https://github.com/kojio145/palaterm/blob/main/SECURITY.md">SECURITY.md</a>.<br>
-    日本語: PalaTerm のコード署名ポリシーです（署名の担当・ビルド方法・外部へ送る情報がないこと）。
+    日本語: PalaTerm のコード署名ポリシーです（署名の担当・ビルド方法・機器以外への通信は押したときの最新版の確認だけであること）。
   </footer>
 </main>
 </body>

@@ -32,6 +32,11 @@ import (
 // the text ends with the line that ends on it.
 var cwHeaderHead = regexp.MustCompile(`(?i)^header\s+(?:motd|login|shell|legal|incoming)\s+(\S)(.*)$`)
 
+// vrpHeaderHead: VRP's form, the text in double quotes
+// ("header login information "text…"); it ends with the line that ends
+// on the closing quote.
+var vrpHeaderHead = regexp.MustCompile(`(?i)^header\s+(?:login|shell)\s+information\s+"(.*)$`)
+
 // cwHeaderMax: a header's text is a few lines; a "header" that does not
 // close within this many lines is not read as one.
 const cwHeaderMax = 100
@@ -65,8 +70,32 @@ type cwHeaders struct {
 	// hide: the side of a changed row a node does not stand for. A row
 	// that pairs a line of a block with a global line after the block's
 	// "#" is two nodes: the block's line, and the global one at the top.
-	hide map[*cnode]uint8
-	cur  uint8 // the hidden side of the node being written (see leafOf)
+	hide  map[*cnode]uint8
+	cur   uint8           // the hidden side of the node being written (see leafOf)
+	same  map[string]bool // headers (by first line) whose text both sides have alike
+	headB map[int]string  // row → B's header, when A's side of the row is another header's line
+	// ends: headers both sides have whose closing line differs. The
+	// comparison may not show that line ("lab b%" reads as a prompt), so
+	// it is told from the logs (review 2026-12-10 B-3).
+	ends map[string]bool
+}
+
+// headerBodies: the text of each header of a log (by its first line), as
+// listed.
+func headerBodies(raw []string, in map[int]string) map[string]string {
+	out := map[string]string{}
+	for i, l := range raw {
+		if name, ok := in[i+1]; ok {
+			out[name] += strings.TrimRight(l, " \t\r") + "\n"
+		}
+	}
+	return out
+}
+
+// lastLine: the last line of a header's text (headerBodies).
+func lastLine(body string) string {
+	body = strings.TrimRight(body, "\n")
+	return strings.TrimSpace(body[strings.LastIndex(body, "\n")+1:])
 }
 
 // leafOf is comwareLeaf for a node: the side the node does not stand for
@@ -86,16 +115,25 @@ func headerLines(raw []string) map[int]string {
 	var out map[int]string
 	for i := 0; i < len(raw); i++ {
 		head := strings.TrimSpace(raw[i])
-		m := cwHeaderHead.FindStringSubmatch(head)
-		if m == nil {
-			continue
-		}
-		delim := m[1]
-		if c := delim[0]; c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '"' {
-			continue // a word (VRP's "header login information …"): not a delimiter
-		}
-		if strings.Contains(m[2], delim) {
-			continue // closed on the same line
+		var delim string
+		if v := vrpHeaderHead.FindStringSubmatch(head); v != nil {
+			// VRP's text in quotes over several lines (review 2026-12-10).
+			if strings.Contains(v[1], `"`) {
+				continue // closed on the same line
+			}
+			delim = `"`
+		} else {
+			m := cwHeaderHead.FindStringSubmatch(head)
+			if m == nil {
+				continue
+			}
+			delim = m[1]
+			if c := delim[0]; c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '"' {
+				continue // a word (VRP's "header login information …"): not a delimiter
+			}
+			if strings.Contains(m[2], delim) {
+				continue // closed on the same line
+			}
 		}
 		end := -1
 		for j := i + 1; j < len(raw) && j <= i+cwHeaderMax; j++ {
@@ -132,17 +170,37 @@ func (w *cmdWriter) comwareHeaders() *cwHeaders {
 	if len(inA) == 0 && len(inB) == 0 {
 		return h
 	}
+	// A header whose text is the same on both sides is no change, even
+	// when the comparison filed its lines under another parent on each
+	// side (review 2026-12-10).
+	bodyA, bodyB := headerBodies(w.rawA, inA), headerBodies(w.rawB, inB)
+	h.same, h.headB, h.ends = map[string]bool{}, map[int]string{}, map[string]bool{}
+	for name, t := range bodyA {
+		if u, ok := bodyB[name]; ok && u == t {
+			h.same[name] = true
+		} else if ok && lastLine(u) != lastLine(t) {
+			h.ends[name] = true
+			h.dirty = true
+		}
+	}
 	for i, l := range lines {
+		var nameA, nameB string
 		if name, ok := inA[l.LineA]; ok && l.Kind != "+" {
 			h.head[i], h.side[i] = name, h.side[i]|sideA
+			nameA = name
 		}
 		if name, ok := inB[l.LineB]; ok && l.Kind != "-" {
 			if h.side[i] == 0 {
 				h.head[i] = name
 			}
 			h.side[i] |= sideB
+			nameB = name
+			if nameA != "" && nameA != name {
+				h.headB[i] = name
+			}
 		}
-		if h.side[i] != 0 && l.Kind != "=" {
+		moved := (l.Kind == "+" || h.same[nameA]) && (l.Kind == "-" || h.same[nameB])
+		if h.side[i] != 0 && l.Kind != "=" && !moved {
 			h.dirty = true
 		}
 	}
@@ -346,13 +404,18 @@ func (w *cmdWriter) comwareCancel(top []*cnode) {
 
 // headerNote: one line to check by hand for a multi-line header that
 // changed (the first time one of its rows comes up; nothing after that).
+// A row that pairs the lines of two headers names both (review
+// 2026-12-10 B-2).
 func (w *cmdWriter) headerNote(row int) []CmdLine {
-	head := w.cw.head[row]
-	if w.cw.done[head] {
-		return nil
+	var out []CmdLine
+	for _, head := range []string{w.cw.head[row], w.cw.headB[row]} {
+		if head == "" || w.cw.done[head] || w.cw.same[head] {
+			continue
+		}
+		w.cw.done[head] = true
+		out = append(out, w.note(head, whyHeader, row))
 	}
-	w.cw.done[head] = true
-	return []CmdLine{w.note(head, whyHeader, row)}
+	return out
 }
 
 // nearNotes: the sides of a row next to a changed header that did not
@@ -556,6 +619,14 @@ func (w *cmdWriter) headerLeftovers() {
 		}
 		if cl := w.headerRow(i); len(cl) > 0 {
 			w.add(chunk{lines: cl, phase: phOther, sub: 5})
+		}
+	}
+	// A header whose closing line alone changed has no changed row.
+	for i := range w.res.Lines {
+		if w.cw.side[i] != 0 && w.cw.ends[w.cw.head[i]] {
+			if cl := w.headerNote(i); len(cl) > 0 {
+				w.add(chunk{lines: cl, phase: phOther, sub: 5})
+			}
 		}
 	}
 }

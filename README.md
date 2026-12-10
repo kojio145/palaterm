@@ -8,7 +8,7 @@ PalaTerm logs in to many network devices at once to collect logs, run command se
 and apply configuration changes in parallel. It ships as a single portable
 Windows exe — no installation required.
 
-> **Status: v1.10.13 (beta).** It works, but expect rough edges. Feedback via Issues is welcome.
+> **Status: v1.10.14 (beta).** It works, but expect rough edges. Feedback via Issues is welcome.
 
 > 日本語の概要: 複数のネットワーク機器（Cisco IOS/ASA・JUNOS・FortiGate・HPE・NEC IX・Yamaha RTX など）に SSH / Telnet / シリアルで一括ログインし、
 > コマンドセットを並列実行してログを自動保存する Windows 用ツールです。Tera Term マクロや手作業のログ取得の置き換えを想定しています。
@@ -32,7 +32,7 @@ Windows exe — no installation required.
   (http or https, any port); self-signed certificates are pinned on first use instead of clicked through. GUI-only devices are supported too
 - 📊 **Edit as table** — edit many devices at once like a spreadsheet: copy and paste with Excel, Ctrl+D, fill series, undo, find and replace;
   changes stay an encrypted draft until saved, and rows with errors can be kept back while the rest are saved
-- 🤖 **Login automation** — 17 built-in OS profiles (Cisco IOS/ASA, JUNOS, FortiGate,
+- 🤖 **Login automation** — 18 built-in OS profiles (Cisco IOS/ASA/Firepower, JUNOS, FortiGate,
   HPE, NEC IX, ALAXALA AX, Yamaha RTX, Linux servers, …) handling enable escalation and pager disabling; all
   profiles are editable and you can add your own
 - 📋 **Batch command execution** — assign named command sets per device and run them in one go (View opens a set read-only in its own window, to keep beside a terminal)
@@ -57,7 +57,7 @@ Windows exe — no installation required.
   "Switch to manual" while connecting) for initial setup over a serial console
 - 🪟 **Tile & broadcast** — open up to 16 terminals side by side in one click, and type into all of them at once
 - 🌐 **English / Japanese UI**
-- 🚫 **Zero external communication** — no telemetry, no auto-update; designed for use inside closed networks
+- 🚫 **No telemetry, no auto-update** — PalaTerm talks only to your devices (and their web pages for GUI login). The one exception is GitHub, and only when you press "Check for updates" or "Download the latest" on the About page; designed for use inside closed networks
 
 ## Requirements
 
@@ -69,12 +69,15 @@ If you forget the master password the vault cannot be recovered.
 
 ## Installation
 
-None needed. Download `PalaTerm-vX.Y-win64.zip` from [Releases](../../releases), extract it, and put the `PalaTerm` folder wherever you like (e.g. `C:\Tools\PalaTerm`). Run `PalaTerm.exe` inside it — the vault, logs and exports are created in that folder, so nothing is scattered around the exe. The bare `PalaTerm.exe` is also attached for updating in place: replace the exe, keep the folder.
+None needed. Download `PalaTerm-v<version>-win64.zip` from [Releases](../../releases), extract it, and put the `PalaTerm` folder wherever you like (e.g. `C:\Tools\PalaTerm`). Run `PalaTerm.exe` inside it — the vault, logs and exports are created in that folder, so nothing is scattered around the exe. The bare `PalaTerm.exe` is also attached for updating in place: replace the exe, keep the folder.
 
-Code signing: applied to the [SignPath Foundation](https://signpath.org/) for free code signing provided by [SignPath.io](https://about.signpath.io/) — see the [code signing policy](https://kojio145.github.io/palaterm/code-signing-policy.html).
+To update from inside PalaTerm: About → "Check for updates" → "Download the latest" → "Replace and restart" (the current exe is moved to `old\`, your data stays as it is).
+
 All PalaTerm data (encrypted vault, logs, exports) is written next to the exe. Its `data\` folder holds the vault and its previous copy (`.bak`),
 the schedule records (`schedule-log.json`, `schedule-dirs.json`, `schedule-checked.json` — names, IDs and times, no credentials),
+`work-cycle.json` (when "Start a new work folder" was last pressed per group; group names and times only), `hostkeys-pending.enc` (SSH host keys first seen while the vault was locked, encrypted, until the next unlock),
 `palaterm.lock` (which PC and user have the folder open; released when PalaTerm exits) and `error.log` (written only when an internal error occurs).
+"Replace and restart" moves the replaced exe to `old\` (as `old\PalaTerm-v<version>.exe`).
 Outside the exe folder PalaTerm writes to two places, neither of which holds devices or credentials:
 - `%APPDATA%\PalaTerm.exe\` — the screen's WebView2 profile: the WebView2 runtime's own browser cache (`EBWebView\`) and the screen settings kept per PC (language, column widths, font sizes, colors).
 - `%LOCALAPPDATA%\PalaTerm\` — window positions and sizes (`main-window.json`, `term-window.json`, `gui-window.json`; numbers only) and the GUI window's temporary WebView2 profile,
@@ -83,12 +86,16 @@ Outside the exe folder PalaTerm writes to two places, neither of which holds dev
 To uninstall, delete the exe folder and, optionally, those two folders.
 One folder runs one PalaTerm: opening the same folder through another path (a drive letter and a UNC path, another PC or user) is refused while the first is open.
 
+PalaTerm is currently unsigned (it aims to be signed through the free code signing of the [SignPath Foundation](https://signpath.org/), provided by [SignPath.io](https://about.signpath.io/) — see the [code signing policy](https://kojio145.github.io/palaterm/code-signing-policy.html)).
 Unsigned executables may trigger a Microsoft Defender SmartScreen warning on first
-launch ("More info" → "Run anyway"). A code-signing certificate has been applied for (SignPath Foundation, see above); releases will be signed once it is granted.
+launch ("More info" → "Run anyway").
+
+Because the exe is new and unsigned, antivirus software (Microsoft Defender included) may flag or quarantine it by a machine-learning verdict.
+The SHA-256 of every release is in its release notes and in the GitHub Actions run, and you can rebuild the same bytes yourself with [docs/BUILD.md](docs/BUILD.md) to compare.
 
 ## Quick start
 
-1. Download `PalaTerm-vX.Y-win64.zip` from [Releases](../../releases) and extract it.
+1. Download `PalaTerm-v<version>-win64.zip` from [Releases](../../releases) and extract it.
 2. Run `PalaTerm.exe` inside the extracted `PalaTerm` folder.
 3. On first launch, set a master password and press "Create & start". It cannot be recovered if forgotten; everything is stored encrypted in `data\palaterm_vault.enc` next to the exe. A new vault comes with a "Sample group" and sample command sets ("[Sample] Cisco router" etc.) to look at or delete. If you moved the exe, copy your old `data\palaterm_vault.enc` next to it instead of creating a new vault.
 4. In the Devices tab, press "+ New group" and name it (e.g. `lab`).

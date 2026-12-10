@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/kojio145/palaterm/internal/session"
@@ -77,6 +78,15 @@ type expecter struct {
 	// whole unconsumed output again (review 2026-11-01).
 	missPat string
 	missLen int
+
+	// jumpCmd is the program words of the jump command last typed on a hop
+	// (jumpToKey): what a hop's "command not found" must name to be the
+	// jump failing (see jumpFailLine).
+	jumpCmd string
+	// hostKeyUntil, until that time, has Expect answer the host-key
+	// question of a hop's ssh that came too late for jumpToKey to see (see
+	// watchHostKey). Zero: not watched.
+	hostKeyUntil time.Time
 
 	newData chan struct{}
 }
@@ -256,9 +266,14 @@ func (e *expecter) Expect(ctx context.Context, pattern string, timeout time.Dura
 			return nil
 		}
 		e.missPat, e.missLen = pattern, len(cur)
+		yes := e.lateHostKey(cur)
 		closed := e.closed
 		e.mu.Unlock()
 
+		if yes {
+			_ = e.Send("yes")
+			continue
+		}
 		if closed {
 			return ErrClosed
 		}
@@ -271,6 +286,76 @@ func (e *expecter) Expect(ctx context.Context, pattern string, timeout time.Dura
 		case <-e.newData:
 		}
 	}
+}
+
+// reLateHostKey is OpenSSH's host-key question as the line the output is on
+// now ("Are you sure you want to continue connecting (yes/no/[fingerprint])? ").
+var reLateHostKey = regexp.MustCompile(`(?i)continue connecting \(yes/no[^\r\n]*\z`)
+
+// watchHostKey has Expect answer "yes", once and until the given time, to
+// the host-key question of a jump host's ssh (reLateHostKey). jumpToKey
+// answers the question for the first moments after the jump command; a far
+// end slow over its key exchange asks later, when the login steps are
+// already waiting for its login prompt, and the question went unanswered
+// until the login ran out of time (review 2026-12-10 A-2). The answer is
+// given from inside the wait that reads the output then — whichever it is,
+// a hop's login or the OS profile's steps — so no second reader takes
+// output from it, and a wait that sees no such question runs as it always
+// has. The question is dropped from the unconsumed output, as jumpToKey
+// drops it. The zero time ends the watch.
+func (e *expecter) watchHostKey(until time.Time) {
+	e.mu.Lock()
+	e.hostKeyUntil = until
+	e.mu.Unlock()
+}
+
+// lateHostKey reports that cur, the unconsumed output, ends on the watched
+// host-key question, and ends the watch (caller holds mu).
+func (e *expecter) lateHostKey(cur string) bool {
+	if e.hostKeyUntil.IsZero() {
+		return false
+	}
+	if time.Now().After(e.hostKeyUntil) {
+		e.hostKeyUntil = time.Time{}
+		return false
+	}
+	if len(cur) > 512 {
+		cur = cur[len(cur)-512:]
+	}
+	if !reLateHostKey.MatchString(cur) {
+		return false
+	}
+	e.hostKeyUntil = time.Time{}
+	e.buf.Reset()
+	e.missPat, e.missLen = "", 0
+	return true
+}
+
+// setJumpTyped notes the jump command typed on a hop, by its words that
+// may name a program (without their directories, space separated): the
+// first word alone missed "TERM=vt100 hopssh ops@jump1", whose "hopssh:
+// command not found" then passed for a line of the far end (diff review
+// 2026-12-10). Options, VAR=value, user@host and numbers name none.
+func (e *expecter) setJumpTyped(cmd string) {
+	var words []string
+	for _, f := range strings.Fields(cmd) {
+		f = f[strings.LastIndexAny(f, `/\`)+1:]
+		if f == "" || strings.ContainsAny(f, "=@{}") || !unicode.IsLetter([]rune(f)[0]) {
+			continue
+		}
+		words = append(words, f)
+	}
+	e.mu.Lock()
+	e.jumpCmd = strings.Join(words, " ")
+	e.mu.Unlock()
+}
+
+// jumpTyped is the words of the jump command last typed that may name a
+// program, space separated ("" for none).
+func (e *expecter) jumpTyped() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.jumpCmd
 }
 
 // Pending returns the output not yet consumed by an Expect (or a Drain).

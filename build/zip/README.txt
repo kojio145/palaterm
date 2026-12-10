@@ -10,7 +10,8 @@ Japanese / 日本語
 アンインストールはこのフォルダを削除するだけです。
 
 使い方: https://kojio145.github.io/palaterm/manual.html
-更新: 新しい PalaTerm.exe でこのフォルダの exe を置き換えるだけです（データはそのまま使えます）。
+更新: PalaTerm のバージョン情報 →「最新版を確認する」→「最新版をダウンロード」→「入れ替えて起動し直す」
+（今の exe は old\ に移ります）。手で新しい PalaTerm.exe に置き換えても構いません（データはそのまま使えます）。
 
 English
 -------
@@ -21,4 +22,5 @@ All data (encrypted device vault in data\, logs in logs\, exports in export\) is
 To uninstall, delete the folder.
 
 Manual: https://kojio145.github.io/palaterm/manual.html
-Update: replace PalaTerm.exe in this folder with the new one (your data carries over).
+Update: in PalaTerm, About -> "Check for updates" -> "Download the latest" -> "Replace and restart"
+(the current exe moves to old\). Or replace PalaTerm.exe in this folder by hand (your data carries over).

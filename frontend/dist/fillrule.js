@@ -34,7 +34,18 @@ function fillReadNotes(info) {
     ${(info.missing || []).length ? `<div class="warn-box err">${esc(t("ファイルに無い列: {c}（その変数は空になります）", { c: info.missing.join(t("、")) }))}</div>` : ""}
     ${(info.warnings || []).length ? `<div class="warn-box">${info.warnings.map(w => esc(terr(w))).join("<br>")}</div>` : ""}`;
 }
-function fillChip(name) { return `<span class="fill-chip">{{${esc(name)}}}</span>`; }
+// A variable's name as shown; a click copies {{name}} to paste into a
+// command (fillCopy below).
+function fillChip(name) { return `<span class="fill-chip" data-fcopy="${esc(name)}" data-tip="${esc(t("クリックでコピー"))}">{{${esc(name)}}}</span>`; }
+function fillCopy(name) { const v = "{{" + name + "}}"; copyText(v, t("{v} をコピーしました", { v })); }
+// Caught before the row under it (a rule's row, a set's row) sees the
+// click: copying a name does nothing else.
+document.addEventListener("click", e => {
+  const c = e.target.closest ? e.target.closest("[data-fcopy]") : null;
+  if (!c) return;
+  e.stopPropagation(); e.preventDefault();
+  fillCopy(c.dataset.fcopy);
+}, true);
 function fillRules() { return INV.fillRules || []; }
 function fillRule(id) { return fillRules().find(r => r.id === id); }
 
@@ -327,7 +338,7 @@ function frResultsHTML() {
   const rows = test.rows || [];
   const unitsN = r.units.length;
   return `<div class="muted" style="font-size:12px;margin-bottom:6px">${esc(t("値の行 {n} → 機器 {d} 台（先頭 {k} 行を表示）", { n: test.total || 0, d: test.devices || 0, k: rows.length }))}${test.excluded ? " · " + esc(t("除外 {x} 行", { x: test.excluded })) : ""}</div>
-    <div class="scrollx"><table class="li-res-t"><thead><tr><th>${esc(t("行"))}</th>${unitsN ? `<th>${esc(t("台"))}</th>` : ""}<th>${esc(t("機器名"))}</th>${r.items.map(it => `<th>${fillChip(it.name || "?")}</th>`).join("")}<th></th></tr></thead><tbody>
+    <div class="scrollx"><table class="li-res-t"><thead><tr><th>${esc(t("行"))}</th>${unitsN ? `<th>${esc(t("台"))}</th>` : ""}<th>${esc(t("機器名"))}</th>${r.items.map(it => `<th>${it.name ? fillChip(it.name) : `<span class="fill-chip">{{?}}</span>`}</th>`).join("")}<th></th></tr></thead><tbody>
     ${rows.map(row => `<tr class="${row.excluded ? "li-skip" : ""}"><td class="muted">${row.line}</td>${unitsN ? `<td class="muted">${(row.unit || 1) > 1 ? esc(frUnitName(row.unit - 2)) : esc(t("1台目"))}</td>` : ""}
       <td>${row.cont ? `<span class="muted">${esc(t("↳ 上と同じ（{d}）", { d: row.device }))}</span>` : `<b>${esc(row.device)}</b>`}</td>
       ${r.items.map(it => `<td class="mono">${row.values[it.name] ? esc(row.values[it.name]) : `<span class="muted">${esc(t("（空）"))}</span>`}</td>`).join("")}
@@ -670,8 +681,12 @@ async function fillLinkDialog(ruleId, set, done) {
     const isNew = !set && mode() === "new";
     const name = set || (isNew ? node.querySelector("#fl-new").value.trim() : node.querySelector("#fl-old").value);
     if (!name) { toast(t("セット名は必須です"), "err"); return; }
+    // A second press while the first is saving read "既にあります".
+    const ok = node.querySelector("#fl-ok");
+    ok.disabled = true;
     try {
-      await App().LinkFillList({ path, ruleId, set: name, new: isNew });
+      try { await App().LinkFillList({ path, ruleId, set: name, new: isNew }); }
+      catch (e) { ok.disabled = false; throw e; }
       close();
       await refreshInventory();
       toast(t("「{n}」に変数の値を読み込みました", { n: name }), "ok");
@@ -748,11 +763,11 @@ function fillEditorBand(box, name, api) {
           <button class="btn sm" type="button" id="fb-reread" data-tip="${esc(t("読み直した値はすぐ保存されます") + (f.path ? "（" + f.path + "）" : ""))}">${esc(t("一覧ファイルを読み直す"))}</button>
           <button class="btn sm" type="button" id="fb-other">${esc(t("別の一覧ファイルにする…"))}</button>`}
           <button class="btn sm" type="button" id="fb-unlink">${esc(t("✕ 外す"))}</button>`
-        : `<span class="muted" style="font-size:12px">${esc(t("まだ読み込んでいません（右上の「＋ 一覧ファイルから変数の値を読み込む…」から）"))}</span>`}
+        : `<span class="muted" style="font-size:12px">${esc(t("まだ読み込んでいません（上の「＋ 一覧ファイルから変数の値を読み込む…」から）"))}</span>`}
       </div>
       ${f && reread ? `<div style="font-size:12px;margin-top:8px">${esc(t("読み直した結果: 機器 {d} 台・{n} 行", { d: reread.devices, n: reread.rows }))}</div>${fillReadNotes(reread)}` : ""}
       ${items.length ? `<div class="row-inline" style="gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px">
-        <span class="muted" style="font-size:12px">${esc(t("変数（押すとカーソルの位置に入ります）:"))}</span>
+        <span class="muted" style="font-size:12px">${esc(t("変数（押すとカーソルの位置に入り、コピーもされます）:"))}</span>
         ${items.map(n => `<button class="fill-chip btn-chip" type="button" data-fbins="${esc(n)}">{{${esc(n)}}}</button>`).join("")}
       </div>` : ""}
       ${f && has ? `<div class="row-inline" style="gap:8px;align-items:center;margin-top:10px">
@@ -762,7 +777,7 @@ function fillEditorBand(box, name, api) {
     </div>`;
     box.querySelectorAll("[data-fbins]").forEach(b => {
       b.onmousedown = e => e.preventDefault(); // the command box keeps the focus
-      b.onclick = () => api.insert("{{" + b.dataset.fbins + "}}");
+      b.onclick = () => { api.insert("{{" + b.dataset.fbins + "}}"); fillCopy(b.dataset.fbins); };
     });
     const re = box.querySelector("#fb-reread");
     if (re) re.onclick = async () => {

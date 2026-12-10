@@ -182,7 +182,7 @@ async function bootTerminalWindow() {
       <div class="tw-tools" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
         <span id="tw-bc-pill" class="pill hidden" style="background:#7c2d12;color:#fed7aa;border:1px solid #f97316"></span>
         <button class="btn sm" id="tw-bcast" data-tip="${esc(t("オンにした窓どうしで、この窓で打ったキーをすべての窓へ同時に送ります（Tera Term のブロードキャストコマンドのリアルタイムモードと同じ）。ログイン中・切断中・ロック中の窓には送りません（Alt+Shift+B でオン／オフ）"))}">${esc(t("同時入力"))}</button>
-        <button class="btn sm" id="tw-tile" data-tip="${esc(t("開いている端末窓をすべて、この窓のある画面いっぱいに並べます（開いた順）"))}">${esc(t("並べ直す"))}</button>
+        <button class="btn sm" id="tw-tile" data-tip="${esc(t("開いている端末窓を、この窓のある画面いっぱいに並べます（開いた順に 16 台まで。それより後に開いた窓は動かしません）"))}">${esc(t("並べ直す"))}</button>
         <button class="btn sm hidden" id="tw-break" data-tip="${esc(t("シリアル回線にブレーク信号を送ります（Alt+B。Tera Term と同じ）。Cisco の起動中に送ると ROMMON に入れます（パスワードリカバリ）"))}">${esc(t("ブレーク"))}</button>
         <button class="btn sm" id="tw-color" data-tip="${esc(t("文字色・背景色を変えます（この PC のすべての端末窓に反映）"))}">${esc(t("色"))}</button>
         <button class="btn sm" id="tw-font-dec" data-tip="${esc(t("文字を小さく（Ctrl+-）"))}">A−</button>
@@ -1240,7 +1240,8 @@ async function bootTerminalWindow() {
   // custom handler sends itself, Ctrl+Shift+6): to the device, unless the
   // window is in no state to take it.
   function typed(d) {
-    if (!isTermReply(d) && !isMouseReport(d)) restoreKeySel();
+    // A selection that cannot be put back never keeps the key from the device.
+    if (!isTermReply(d) && !isMouseReport(d)) { try { restoreKeySel(); } catch (e) { } }
     if (locked || hkOpen) return;
     // After a disconnect, Enter opens the session again (the 再接続 button).
     if (closed) { if (d === "\r" && canReconnect()) reconnect(); return; }

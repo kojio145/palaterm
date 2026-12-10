@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/png" href="favicon.png">
 <title>PalaTerm - 複数のネットワーク機器へ SSH / Telnet / シリアルで一括ログイン・並列コマンド実行（Windows）</title>
-<meta name="description" content="PalaTerm は Cisco・JUNOS・FortiGate・NEC IX・Yamaha RTX など複数台のネットワーク機器に SSH / Telnet / シリアルで同時ログインし、コマンドを一括実行してログを自動保存する Windows 用のポータブルツールです。Tera Term マクロや手作業のログ採取の置き換えに。インストール不要・外部通信ゼロ・MIT ライセンス。">
+<meta name="description" content="PalaTerm は Cisco・JUNOS・FortiGate・NEC IX・Yamaha RTX など複数台のネットワーク機器に SSH / Telnet / シリアルで同時ログインし、コマンドを一括実行してログを自動保存する Windows 用のポータブルツールです。Tera Term マクロや手作業のログ採取の置き換えに。インストール不要・テレメトリなし・MIT ライセンス。">
 <link rel="canonical" href="https://kojio145.github.io/palaterm/">
 <meta property="og:title" content="PalaTerm - ネットワーク機器への一括ログイン・並列コマンド実行ツール">
-<meta property="og:description" content="複数の NW 機器に SSH / Telnet / シリアルで同時ログインし、コマンド一括実行とログ自動保存を行う Windows 用ツール。インストール不要・外部通信ゼロ。">
+<meta property="og:description" content="複数の NW 機器に SSH / Telnet / シリアルで同時ログインし、コマンド一括実行とログ自動保存を行う Windows 用ツール。インストール不要・テレメトリなし。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kojio145.github.io/palaterm/">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"PalaTerm","operatingSystem":"Windows 10, Windows 11","applicationCategory":"DeveloperApplication","softwareVersion":"1.10.13","license":"https://opensource.org/licenses/MIT","url":"https://kojio145.github.io/palaterm/","downloadUrl":"https://github.com/kojio145/palaterm/releases/latest","description":"Batch SSH/Telnet/Serial login and parallel command execution tool for network devices.","offers":{"@type":"Offer","price":"0","priceCurrency":"JPY"}}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"PalaTerm","operatingSystem":"Windows 10, Windows 11","applicationCategory":"DeveloperApplication","softwareVersion":"1.10.14","license":"https://opensource.org/licenses/MIT","url":"https://kojio145.github.io/palaterm/","downloadUrl":"https://github.com/kojio145/palaterm/releases/latest","description":"Batch SSH/Telnet/Serial login and parallel command execution tool for network devices.","offers":{"@type":"Offer","price":"0","priceCurrency":"JPY"}}
 </script>
 <style>
   :root { --ground:#f6f8fb; --panel:#fff; --panel-2:#eef2f7; --ink:#1b2430; --ink-soft:#4c5a6b; --ink-faint:#7a889a; --line:#dde4ec; --accent:#2563eb; --accent-soft:#e5edff; }
@@ -54,7 +54,7 @@
     <a class="btn" href="manual.html">使い方マニュアル</a>
     <a class="btn" href="https://github.com/kojio145/palaterm">ソースコード（GitHub）</a>
   </div>
-  <p class="note">現在 v1.10.13（β）。Windows 10 / 11（x64）。未署名のため初回起動時に SmartScreen の警告が出ることがあります（「詳細情報」から「実行」）。コード署名は <a href="https://signpath.org/">SignPath Foundation</a> の無料署名（<a href="https://about.signpath.io/">SignPath.io</a> 提供）を申請中です。詳細は<a href="code-signing-policy.html">コード署名ポリシー</a>。MIT ライセンス・商用利用可。</p>
+  <p class="note">現在 v1.10.14（β）。Windows 10 / 11（x64）。exe は現在、未署名です（<a href="https://signpath.org/">SignPath Foundation</a> の無料コード署名〈<a href="https://about.signpath.io/">SignPath.io</a> 提供〉を目指しています。<a href="code-signing-policy.html">コード署名ポリシー</a>）。そのため初回起動時に SmartScreen の警告が出ることがあります（「詳細情報」から「実行」）。また、未署名の新しい exe のため、ウイルス対策ソフト（Microsoft Defender を含む）が機械学習の判定で検出・隔離することがあります。配布物の SHA-256 は Release ノートと GitHub Actions の実行結果に載せており、<a href="https://github.com/kojio145/palaterm/blob/main/docs/BUILD.md">BUILD.md</a> の手順で同じバイト列を自分でビルドして確かめられます。MIT ライセンス・商用利用可。</p>
 
   <figure class="shot">
     <img src="img/run-ja.png" width="1424" height="480" alt="PalaTerm の実行タブ: 4台のルータへコマンドセットを並列実行している画面" loading="eager">
@@ -70,7 +70,7 @@
     <div class="card"><b>同時ログイン</b>機器リストの全台へ並列接続。同時実行数は調整できます。</div>
     <div class="card"><b>3 つの接続方式</b>SSH / Telnet / シリアルコンソール（USB 変換 1 本なら COM ポート自動選択）。</div>
     <div class="card"><b>踏み台（多段）対応</b>踏み台サーバ経由の多段接続。SSH 公開鍵認証（Ed25519 / RSA / ECDSA / 旧形式 DSA、パスフレーズ付き鍵）に対応。</div>
-    <div class="card"><b>ログイン自動化</b>Cisco IOS / ASA、JUNOS、FortiGate、HPE、NEC IX、ALAXALA AX、Yamaha RTX、Linux サーバなど 17 種の OS プロファイル内蔵。enable 昇格やページャ無効化まで自動。プロファイルは編集・自作可。</div>
+    <div class="card"><b>ログイン自動化</b>Cisco IOS / ASA / Firepower、JUNOS、FortiGate、HPE、NEC IX、ALAXALA AX、Yamaha RTX、Linux サーバなど 18 種の OS プロファイル内蔵。enable 昇格やページャ無効化まで自動。プロファイルは編集・自作可。</div>
     <div class="card"><b>コマンド一括実行</b>名前付きコマンドセットを機器ごとに割り当てて一括実行。</div>
     <div class="card"><b>ログ自動保存</b><code>{host}_{site}_{role}_{stage}_{date}_{time}.txt</code> 形式で保存。命名はプレースホルダで変更可。</div>
     <div class="card"><b>ログの grep</b>1 回の実行のログファイルすべて（またはログフォルダ全体）をまとめて検索し、一致した行からログを開けます。</div>
@@ -83,7 +83,7 @@
     <div class="card"><b>認証情報の暗号化保存</b>マスターパスワードによる AES-256-GCM 暗号化。平文では保存しません。</div>
     <div class="card"><b>対話接続</b>1 台へのログイン自動化を済ませてから内蔵ターミナル（xterm.js）で手動操作に引き継げます。自動ログインなしの接続（Shift+クリック）でシリアルからの初期設定も。</div>
     <div class="card"><b>並べて接続・同時入力</b>選んだ機器（最大 16 台）の対話窓をボタン 1 つで並べて開き、1 つの窓で打ったキーを同時入力オンの全窓へ送ります。</div>
-    <div class="card"><b>外部通信ゼロ</b>テレメトリなし・自動更新なし。閉域の社内ネットワークでの利用を想定した設計です。</div>
+    <div class="card"><b>テレメトリなし・自動更新なし</b>通信するのは機器（GUI ログインでは機器の Web 画面）だけ。例外は、バージョン情報で「最新版を確認する」「最新版をダウンロード」を押したときの GitHub だけです。閉域の社内ネットワークでの利用を想定した設計です。</div>
   </div>
 
   <h2>こんな場面に</h2>
@@ -104,7 +104,7 @@
   <p>詳しくは <a href="manual.html">使い方マニュアル</a>、<a href="https://github.com/kojio145/palaterm/blob/main/docs/USAGE.md">USAGE.md</a>、<a href="https://github.com/kojio145/palaterm/blob/main/docs/SECURITY.md">セキュリティレビュー記録</a> を参照してください。開発の経緯と設計の考え方は <a href="https://zenn.dev/kjo145/articles/palaterm-batch-login-go-wails">Zenn の開発記</a> にまとめています。配布物の署名とビルドの方針は <a href="code-signing-policy.html">Code signing policy</a> にあります。</p>
 
   <h2>English</h2>
-  <p>PalaTerm is a batch login tool for network engineers: parallel SSH / Telnet / serial access to many network devices, batch command execution and automatic log saving, shipped as a single portable Windows executable. A Tera Term macro alternative. See the <a href="https://github.com/kojio145/palaterm">GitHub repository</a> for the English README, and the <a href="code-signing-policy.html">code signing policy</a> for how releases are built and signed. Code signing: applied to the <a href="https://signpath.org/">SignPath Foundation</a> for free code signing provided by <a href="https://about.signpath.io/">SignPath.io</a>.</p>
+  <p>PalaTerm is a batch login tool for network engineers: parallel SSH / Telnet / serial access to many network devices, batch command execution and automatic log saving, shipped as a single portable Windows executable. A Tera Term macro alternative. See the <a href="https://github.com/kojio145/palaterm">GitHub repository</a> for the English README, and the <a href="code-signing-policy.html">code signing policy</a> for how releases are built and signed. PalaTerm is currently unsigned; it aims to be signed through the free code signing of the <a href="https://signpath.org/">SignPath Foundation</a>, provided by <a href="https://about.signpath.io/">SignPath.io</a>.</p>
 
   <footer>
     PalaTerm is an open-source project (MIT License) by KJO. This is a spare-time project; issues are read but answered on an irregular schedule.<br>

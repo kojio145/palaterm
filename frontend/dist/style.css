@@ -884,6 +884,8 @@ tr.li-nounit td { font-size: 11px; font-style: italic; background: rgba(147,161,
 .fill-chip { font-family: "Consolas", monospace; font-size: 12px; color: #7dd3fc; background: rgba(56,189,248,.14); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
 button.btn-chip { border: 1px solid rgba(56,189,248,.45); cursor: pointer; padding: 3px 8px; }
 button.btn-chip:hover { background: rgba(56,189,248,.28); }
+.fill-chip[data-fcopy] { cursor: pointer; }
+.fill-chip[data-fcopy]:hover { background: rgba(56,189,248,.28); }
 .fill-file { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-3); }
 .fill-band { border: 1px solid #38bdf8; background: rgba(56,189,248,.06); border-radius: 10px; padding: 10px 14px; margin: 8px 0 10px; }
 .fill-prev { margin-top: 6px; max-height: 180px; overflow: auto; background: var(--bg-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; line-height: 1.7; white-space: pre; }

@@ -1764,7 +1764,21 @@ func (w *cmdWriter) comware() {
 		if !inHeader[n.row] && w.comwareVlanHead(n, vlans, batch) {
 			continue
 		}
+		from := len(w.chunks)
 		w.comwareBlock(n)
+		if len(n.kids) == 0 {
+			// A VLAN range ("vlan 20 to 30", "vlan batch 20 30") the
+			// comparison took for a heading (a global line past its "#"
+			// was filed under it) that holds nothing now: it enters no
+			// view, and a "quit" after it would drop the session out of
+			// the system view (review 2026-12-10 A-1). The rest as it was.
+			for i := from; i < len(w.chunks); i++ {
+				c := &w.chunks[i]
+				if k := len(c.lines); k == 2 && c.lines[1].Context && c.lines[1].Text == "quit" && cwVlanRange(c.lines[0].Text) {
+					c.lines = c.lines[:1]
+				}
+			}
+		}
 	}
 	w.comwareVlanChunks(tree, inHeader, vlans, batch)
 	w.headerLeftovers()

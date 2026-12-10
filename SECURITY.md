@@ -18,13 +18,17 @@ Only the latest release is supported. Older releases do not receive fixes.
 
 PalaTerm is designed for use inside closed networks:
 
-- No telemetry, no auto-update, no external communication of any kind
+- No telemetry, no auto-update. PalaTerm connects only to the devices and jump hosts you configure
+  (and a device's web page when you open its GUI login). The one exception is GitHub (the latest release),
+  only when you press "Check for updates" or "Download the latest" on the About page
 - Credentials are stored only in an AES-256-GCM encrypted vault protected by a
   master password (scrypt key derivation)
 - SSH host keys are pinned on a trust-on-first-use (TOFU) basis. This covers the first hop
   (the device, or the first jump host) and, in the "SSH tunnel" jump-host mode, every hop.
   In the default "type commands on the jump host" mode the inner hops are verified by the
-  jump host's own ssh client and its known_hosts; an unknown-host prompt there is answered "yes"
+  jump host's own ssh client and its known_hosts; an unknown-host prompt there is answered "yes".
+  From v1.10.14, a key first accepted in an interactive terminal window is recorded too, but only
+  when the vault has no key for that device yet (a recorded key is never replaced)
 
 The full security review record (currently in Japanese) is in
 [docs/SECURITY.md](docs/SECURITY.md).

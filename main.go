@@ -282,6 +282,9 @@ func runPasteWindow(device string, spare bool) {
 func runMainApp() {
 	// One main window per folder: a second start shows the first (it may be
 	// in the tray running 予約) and ends.
+	if startedFromOldDir() {
+		return
+	}
 	if !claimSingleInstance() {
 		return
 	}

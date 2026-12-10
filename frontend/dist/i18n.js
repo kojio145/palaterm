@@ -1964,7 +1964,7 @@ const I18N_EN = {
   "同時入力中: この内容はほかの {n} 台の窓にも送られます": "Broadcast on: this text also goes to {n} other window(s)",
   "オンにした窓どうしで、この窓で打ったキーをすべての窓へ同時に送ります（Tera Term のブロードキャストコマンドのリアルタイムモードと同じ）。ログイン中・切断中・ロック中の窓には送りません": "Keys typed here go to every window that has this on, at the same time (like Tera Term's broadcast command in real-time mode). Windows still logging in, disconnected or locked receive nothing",
   "同時入力": "Broadcast",
-  "開いている端末窓をすべて、この窓のある画面いっぱいに並べます（開いた順）": "Lay out every open terminal window over this window's screen (in the order they were opened)",
+  "開いている端末窓を、この窓のある画面いっぱいに並べます（開いた順に 16 台まで。それより後に開いた窓は動かしません）": "Lay out the open terminal windows over this window's screen (in the order they were opened, up to 16; windows opened after that stay where they are)",
   "並べ直す": "Tile",
   "文字色・背景色を変えます（この PC のすべての端末窓に反映）": "Change the text and background colors (all terminal windows on this PC)",
   "同時入力 オン": "Broadcast ON",
@@ -2022,11 +2022,12 @@ const I18N_EN = {
   "同時入力をオフにできませんでした": "Could not turn broadcast off",
   "⚠ 非表示の行にチェック済みが {n} 台あります。一括変更・一括削除には含まれません（含めるには絞り込みを解除）": "⚠ {n} ticked device(s) are hidden by the filter. Bulk change / bulk delete leave them out (clear the filter to include them)",
   "⚠ 非表示の行にチェック済みが {n} 台あります。一括変更・一括削除には含まれません（並べて接続には含まれます。含めるには絞り込みを解除）": "⚠ {n} ticked device(s) are hidden by the filter. Bulk change / bulk delete leave them out; Connect tiled includes them (clear the filter to include them everywhere)",
+  "⚠ 前回の実行結果と再実行ボタン（失敗・中止 {n}台）は消えます": "⚠ This clears the last run's results and the re-run button ({n} failed / stopped)",
   "前回の実行結果と再実行ボタン（失敗・中止 {n}台）は消えます。<br>クリアしますか？": "This clears the last run's results and the re-run button ({n} failed / stopped).<br>Clear?",
   "クリアする": "Clear",
   "機器 {n} 台がこの OS タイプを使用中のため削除できません（{d}）。機器の OS タイプを変えてから削除してください": "{n} device(s) use this OS type, so it cannot be deleted ({d}). Change their OS type first, then delete it",
   "接続していないため、貼り付け内容（{n} 行）は送っていません。接続後に「再表示」から送れます": "Not connected, so the paste ({n} lines) was not sent. Once connected, send it from Show again",
-  "機器のユーザー名・パスワード・enable パスワード・秘密鍵ファイル・鍵のパスフレーズと、グループ既定の認証情報を空欄にして書き出します。受け取った人は読み込んだあとに自分の認証情報を入れます（認証情報の欄が空の行は、既存の機器の今の値を残して読み込まれます）": "Writes the devices' usernames, passwords, enable passwords, private key files and key passphrases, and the groups' default credentials, as blanks. The recipient enters their own credentials after importing (a row whose credential fields are blank keeps an existing device's current values on import)",
+  "機器のユーザー名・パスワード・enable パスワード・鍵のパスフレーズと、グループ既定の認証情報を空欄にして書き出します（秘密鍵ファイルのパスは残ります）。受け取った人は読み込んだあとに自分の認証情報を入れます（認証情報の欄が空の行は、既存の機器の今の値を残して読み込まれます）": "Writes the devices' usernames, passwords, enable passwords and key passphrases, and the groups' default credentials, as blanks (the private key file paths stay). The recipient enters their own credentials after importing (a row whose credential fields are blank keeps an existing device's current values on import)",
   "機器の認証情報を含めない（人に渡す用） ⓘ": "Leave out device credentials (for handing over) ⓘ",
   "⚠ 認証情報を含めないチェックが入っていると、「全機器」でも完全なバックアップになりません": "⚠ With a \"leave out credentials\" box ticked, even \"All devices\" is not a complete backup",
   "⚠ OSタイプのログイン手順に、パスワード以外のプロンプトへパスワードを送る行があります。内容を確認してください: {g}": "⚠ An OS type's login steps send a password to a prompt that is not a password prompt. Check them: {g}",
@@ -2253,7 +2254,7 @@ Object.assign(I18N_EN, {
   "接続タイムアウト": "Connect timeout",
   "コマンドタイムアウト": "Command timeout",
   "自動ロック": "Auto-lock",
-  "一括実行中のため実行タブは切り替えません。終了後に実行タブの「⚡ 接続確認のみ」で試せます": "A batch is running: the run tab is left as it is. Try it with the run tab's ⚡ Check connections once the batch has finished",
+  "一括実行中のため実行タブは切り替えません。終了後に実行タブの「⚡ 接続確認のみ」で試せます": "A batch is running: the run tab is left as it is. Try it with the run tab's ⚡ Test login only once the batch has finished",
   "前回の実行結果を残したため、実行タブのグループは切り替えませんでした": "The run tab kept its group, so the last run's results stay",
   "この版で保存できるようにできませんでした（読み取り専用のままです）": "Could not enable saving from this version (it stays read-only)",
   "条件が変わりました。「比較する」を押し直してください": "The selection changed. Press \"Compare\" again",
@@ -2907,6 +2908,7 @@ I18N_EN_PATTERNS.push(
   [/^プロファイル「(.+?)」の待つ文字列の正規表現が長すぎます（([0-9]+) 文字まで）$/, 'Profile "$1": a wait-for regexp is too long ($2 characters at most)'],
   [/^プロファイル「(.+?)」の待つ文字列の正規表現が複雑すぎます$/, 'Profile "$1": a wait-for regexp is too complex'],
   [/^プロファイル「(.+?)」の(ログイン手順|ページ送り手順|切断手順) ([0-9]+) は \{password\}\/\{enable\} を待つ文字列なしで送ります（パスワードのプロンプトを待ってから送るようにしてください）$/, (m, a, b, c) => `Profile "${a}": ${({"ログイン手順": "login step", "ページ送り手順": "pager step", "切断手順": "disconnect step"})[b]} ${c} sends {password}/{enable} without waiting for anything (wait for the password prompt first)`],
+  [/^(ログイン手順|ページ送り手順|切断手順|応答) ([0-9]+): (.*)（(.+?)）$/, (m, a, b, c, d) => `${({"ログイン手順": "login step", "ページ送り手順": "pager step", "切断手順": "disconnect step", "応答": "answer"})[a]} ${b}: ${c} (${t(d)})`],
   [/(ログイン手順|ページ送り手順|切断手順) ([0-9]+): 「(.*?)」 → /, (m, a, b, c) => `${({"ログイン手順": "login step", "ページ送り手順": "pager step", "切断手順": "disconnect step"})[a]} ${b}: "${c}" → `],
   [/^1 行目（見出し）に「(.+?)」の列が 2 つあります（([0-9]+) 列目と ([0-9]+) 列目）$/, 'The first row (header) has the column "$1" twice (columns $2 and $3)'],
   [/^ファイルが大きすぎます（上限 ([0-9]+) MB）$/, "The file is too large ($1 MB at most)"],
@@ -3259,7 +3261,7 @@ Object.assign(I18N_EN, {
   "読み直した値はすぐ保存されます": "The values read again are saved at once",
   "一覧ファイルを読み直す": "Read the list file again",
   "別の一覧ファイルにする…": "Another list file…",
-  "まだ読み込んでいません（右上の「＋ 一覧ファイルから変数の値を読み込む…」から）": "Not read yet (use \"＋ Read variable values from a list file…\" at the top right)",
+  "まだ読み込んでいません（上の「＋ 一覧ファイルから変数の値を読み込む…」から）": "Not read yet (use \"＋ Read variable values from a list file…\" above)",
   "読み直した結果: 機器 {d} 台・{n} 行": "Read again: {d} device(s), {n} rows",
   "複製元の一覧ファイルの値を、この複製には入れません。よろしいですか？": "The copy will go without the values of the source's list file. Go on?",
   "読み込んだ一覧ファイルを外しますか？読み込んだ値も消えます（コマンドはそのまま残ります）。外すとすぐ保存されます": "Remove the list file read? The values read go too (the commands stay). This is saved at once",
@@ -3395,6 +3397,13 @@ I18N_EN_PATTERNS.push(
   [/コマンドセットが無いためログインのみの機器: (.+?)(?=。|$)/, "Only logged in (no command set): $1"],
 );
 I18N_EN["質問の表示が Ctrl+C で戻らなかったため、ログアウトせずにシリアルを閉じました（コンソールはログインしたままです。次に使う前に確認してください）"] = "The question on screen did not go away with Ctrl+C, so the serial line was closed without logging out (the console is still logged in: check it before its next use)";
+// Variables copy on a click; review 2026-12-10 (screens).
+Object.assign(I18N_EN, {
+  "クリックでコピー": "Click to copy",
+  "変数（押すとカーソルの位置に入り、コピーもされます）:": "Variables (click to put one in at the cursor; it is copied too):",
+  "B の機器を A の設定に戻すコマンドを、両方のログの設定（show running-config 等）全体を比べて作り、右に表示します（画面の範囲・セクションの選択とは関係ありません。コピー用。実行はしません）": "Make the commands that take device B back to A's configuration by comparing the whole configuration (show running-config etc.) in both logs, and show them on the right (the range and section picked on screen do not apply; for copying, nothing is sent)",
+  "A の機器を B と同じにするコマンドを、両方のログの設定（show running-config 等）全体を比べて作り、右に表示します（画面の範囲・セクションの選択とは関係ありません。コピー用。実行はしません）": "Make the commands that bring device A to B's configuration by comparing the whole configuration (show running-config etc.) in both logs, and show them on the right (the range and section picked on screen do not apply; for copying, nothing is sent)",
+});
 // v1.10.12 (review 2026-12-05).
 Object.assign(I18N_EN, {
   "接続先が変わる機器があります": "Some devices will change address",
@@ -3416,6 +3425,9 @@ Object.assign(I18N_EN, {
   "取り込む行がなくなりました": "There are no rows left to import",
   "下書き 並び順（未反映）": "Draft: row order (not applied)",
   "下書きを復元しました（並び順）": "Draft restored (row order)",
+  "⚠ OSタイプの手順に、機器の設定を変更するコマンドを送る行があります。この行は実行のたびに確認なしで送られるので、内容を確認してください: {g}": "⚠ An OS type's steps send a command that changes the device's configuration. Such a line is sent on every run without confirmation, so check it: {g}",
+  "確認画面を表示した後で、ファイルの内容が変わりました。もう一度「読込」からファイルを選び直してください": "The file changed after the confirmation screen was shown. Choose the file again from \"Import\"",
+  "新しい版への入れ替え中のため、一括実行を始められません": "A batch cannot start while PalaTerm is being replaced with the new version",
 });
 I18N_EN_PATTERNS.push(
   [/引用符の閉じていないセルがあり、行ごとに読みました（([0-9, ]+?) 行目(?: ほか ([0-9]+) 行)?）/, (m, a, b) => `Some cells have an unclosed quote; the lines were read as separate rows (line ${a}${b ? ` and ${b} more` : ""})`],
@@ -3424,3 +3436,9 @@ I18N_EN_PATTERNS.push(
   [/グループ既定の ?(?=パスワードに|enableパスワードに)/, "Group default: "],
   [/(enableパスワード|鍵パスフレーズ|パスワード)に改行・制御文字は使えません/, (m, a) => `the ${a === "パスワード" ? "password" : a === "enableパスワード" ? "enable password" : "key passphrase"} cannot contain line breaks or control characters`],
 );
+// v1.10.14 (review 2026-12-10, sixth).
+Object.assign(I18N_EN, {
+  "仮の紐付けを元に戻す": "Undo the guessed fields",
+  "仮の紐付けを入れたあとに変えた内容（ルール名・紐付け・加工手順など）も、入れる前の状態に戻ります。元に戻しますか？": "Everything changed since the fields were guessed (the rule name, the fields, their steps and so on) also goes back to how it was before. Undo?",
+  "前回の実行結果と再実行ボタン（失敗・中止 {n}台）は消えます。<br>クリアして、接続確認を始めますか？": "This clears the last run's results and the re-run button ({n} failed / stopped).<br>Clear them and start the login test?",
+});

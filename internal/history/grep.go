@@ -38,7 +38,9 @@ type GrepRequest struct {
 // GrepHit is one matching line of a file: its number as the log viewer
 // counts lines (the file's text as it was on the screen, see
 // CleanTranscript), its text, and where the matches are in it (character
-// offsets, start inclusive, end exclusive) for the page to light.
+// offsets, start inclusive, end exclusive) for the page to light. A line
+// longer than grepHitMax characters comes as the part around its first
+// match (clipHit).
 type GrepHit struct {
 	Line  int      `json:"line"`
 	Text  string   `json:"text"`
@@ -82,6 +84,11 @@ const (
 	grepMaxSpans = 50
 	// grepWorkers is how many files are read at once.
 	grepWorkers = 4
+	// grepHitSide is how many characters of a long line are kept on each
+	// side of the start of its first match; grepHitMax, the longest line
+	// returned whole.
+	grepHitSide = 2000
+	grepHitMax  = 2 * grepHitSide
 )
 
 // ErrGrepQuery is returned for an empty query.
@@ -104,7 +111,14 @@ func newGrepMatcher(req GrepRequest) (grepMatcher, error) {
 	}
 	re, err := regexp.Compile(q)
 	if err != nil {
-		return nil, fmt.Errorf("正規表現が不正です: %s", regexErrText(err))
+		msg := regexErrText(err)
+		if !req.CaseSensitive {
+			// The (?i) put in front above is not what the user typed: taken
+			// out of the expression the message quotes — once, so one the
+			// user wrote stays.
+			msg = strings.Replace(msg, "`(?i)", "`", 1)
+		}
+		return nil, fmt.Errorf("正規表現が不正です: %s", msg)
 	}
 	return func(line string) [][2]int {
 		locs := re.FindAllStringIndex(line, grepMaxSpans)
@@ -137,6 +151,63 @@ func newGrepMatcher(req GrepRequest) (grepMatcher, error) {
 // regexErrText strips the "error parsing regexp: " the library prefixes.
 func regexErrText(err error) string {
 	return strings.TrimPrefix(err.Error(), "error parsing regexp: ")
+}
+
+// clipHit is a hit's text and spans as they are returned: the line itself
+// up to grepHitMax characters, and of a longer one (a capture without line
+// breaks can be megabytes, and every hit crosses to the page) the
+// grepHitSide characters before and after the start of its first match,
+// with "…" on each side that was cut. The spans move with the text; one
+// that starts past the cut is dropped, one that runs across it ends there.
+func clipHit(line string, spans [][2]int) (string, [][2]int) {
+	// Bytes are never fewer than characters: most lines stop here.
+	if len(line) <= grepHitMax || len(spans) == 0 {
+		return line, spans
+	}
+	n := utf8.RuneCountInString(line)
+	if n <= grepHitMax {
+		return line, spans
+	}
+	from, to := spans[0][0]-grepHitSide, spans[0][0]+grepHitSide
+	if from < 0 {
+		from = 0
+	}
+	if to > n {
+		to = n
+	}
+	// Character offsets → byte offsets (a cut never splits a character).
+	bFrom, bTo := len(line), len(line)
+	c := 0
+	for b := range line {
+		if c == from {
+			bFrom = b
+		}
+		if c == to {
+			bTo = b
+			break
+		}
+		c++
+	}
+	text, shift := line[bFrom:bTo], from
+	if from > 0 {
+		text = "…" + text
+		shift-- // the "…" is one character in front
+	}
+	if to < n {
+		text += "…"
+	}
+	out := make([][2]int, 0, len(spans))
+	for _, sp := range spans {
+		if sp[0] >= to {
+			break
+		}
+		e := sp[1]
+		if e > to {
+			e = to
+		}
+		out = append(out, [2]int{sp[0] - shift, e - shift})
+	}
+	return text, out
 }
 
 // Grep searches the log files. Files are the ones isLogFile admits, under
@@ -220,6 +291,10 @@ func Grep(ctx context.Context, req GrepRequest) (*GrepResult, error) {
 		file    GrepFile
 		skipped bool
 		count   int
+		// read: the file was read to its end (or its hits are reported).
+		// A file the time limit left unread, or cut short with no hit, is
+		// neither searched nor a "no hit" (review 2026-12-10).
+		read bool
 	}
 	outs := make([]outcome, len(targets))
 	var wg sync.WaitGroup
@@ -233,13 +308,14 @@ func Grep(ctx context.Context, req GrepRequest) (*GrepResult, error) {
 		go func(i int, tg target) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			f, ok := grepFile(ctx, tg.path, tg.rel, match, maxHits)
+			f, ok, cut := grepFile(ctx, tg.path, tg.rel, match, maxHits)
 			if !ok {
 				outs[i].skipped = true
 				return
 			}
 			outs[i].file = f
 			outs[i].count = f.Count
+			outs[i].read = !cut || f.Count > 0
 		}(i, tg)
 	}
 	wg.Wait()
@@ -248,6 +324,9 @@ func Grep(ctx context.Context, req GrepRequest) (*GrepResult, error) {
 	for _, o := range outs {
 		if o.skipped {
 			res.Skipped++
+			continue
+		}
+		if !o.read {
 			continue
 		}
 		res.Searched++
@@ -275,16 +354,16 @@ func Grep(ctx context.Context, req GrepRequest) (*GrepResult, error) {
 
 // grepFile reads one file and returns its matching lines (up to maxHits of
 // them; Count says how many there were). ok is false for a file that could
-// not be read or is too large.
-func grepFile(ctx context.Context, path, rel string, match grepMatcher, maxHits int) (GrepFile, bool) {
-	f := GrepFile{Path: path, Rel: rel, Hits: []GrepHit{}}
+// not be read or is too large. cut: ctx stopped it before the end.
+func grepFile(ctx context.Context, path, rel string, match grepMatcher, maxHits int) (f GrepFile, ok, cut bool) {
+	f = GrepFile{Path: path, Rel: rel, Hits: []GrepHit{}}
 	info, err := os.Stat(path)
 	if err != nil || info.Size() > GrepMaxFile {
-		return f, false
+		return f, false, false
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return f, false
+		return f, false, false
 	}
 	// The viewer shows CleanTranscript's text and counts its lines, so the
 	// line numbers here open at the right place there.
@@ -292,6 +371,7 @@ func grepFile(ctx context.Context, path, rel string, match grepMatcher, maxHits 
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		if i%2000 == 0 && ctx.Err() != nil {
+			cut = true
 			break
 		}
 		spans := match(line)
@@ -300,8 +380,9 @@ func grepFile(ctx context.Context, path, rel string, match grepMatcher, maxHits 
 		}
 		f.Count++
 		if len(f.Hits) < maxHits {
-			f.Hits = append(f.Hits, GrepHit{Line: i + 1, Text: line, Spans: spans})
+			text, spans := clipHit(line, spans)
+			f.Hits = append(f.Hits, GrepHit{Line: i + 1, Text: text, Spans: spans})
 		}
 	}
-	return f, true
+	return f, true, cut
 }

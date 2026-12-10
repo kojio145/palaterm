@@ -511,6 +511,12 @@ func wakeSerial(ctx context.Context, exp *expecter, prof profile.Profile) {
 		wait  = time.Second
 	)
 	for i := 0; i < tries; i++ {
+		// A run stopped during the wait below types nothing more: the next
+		// round's backspaces and Enter went out after the stop (review
+		// 2026-12-10 B-1).
+		if ctx.Err() != nil {
+			return
+		}
 		if err := exp.SendRaw(eraseLine); err != nil {
 			return
 		}
@@ -793,6 +799,10 @@ func (r *Runner) connect(ctx context.Context, dev *model.Device, s model.Setting
 	// the login below must not end on that shell (see landing).
 	var hop *landing
 	if len(bastions) > 0 && !dev.Tunneled() {
+		// A late host-key question of a jump is answered while the logins
+		// run (up to the login wait), not after connect returns — on a
+		// failed hop too.
+		defer exp.watchHostKey(time.Time{})
 		if hop, err = r.traverseBastions(ctx, exp, bastions, dev, loginTimeout); err != nil {
 			return exp, prof, "", &hopError{err}
 		}

@@ -284,7 +284,7 @@ func expandName(tmpl string, f Fields, now time.Time) string {
 	}
 	name := expand(dropEmpty(tmpl, vals), vals)
 	ext := filepath.Ext(name)
-	base := strings.Trim(strings.TrimSuffix(name, ext), "_")
+	base := trimNameEnds(strings.TrimSuffix(name, ext), "_")
 	name = base + ext
 	if base == "" {
 		name = sanitize(f.Host) + ".txt"
@@ -533,9 +533,31 @@ func Claim(dir, tmpl string, f Fields, now time.Time) (string, error) {
 	return path, nil
 }
 
+// ClaimPath is Claim for a path already built (the terminal window's log,
+// named into the group's work folder): the empty file at path, or at the
+// first free path_2, path_3, … (before the extension), created with
+// O_EXCL so two windows opened at once never share one file — UniquePath
+// only looked, and both took the same free name (review 2026-12-10). The
+// caller removes the file if nothing ever goes into it.
+func ClaimPath(path string) (string, error) {
+	path, fh, err := createAt(path)
+	if err != nil {
+		return "", err
+	}
+	if err := fh.Close(); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // create makes a new file under the template's name, never an existing one.
 func create(dir, tmpl string, f Fields, now time.Time) (string, *os.File, error) {
-	path := Path(dir, tmpl, f, now)
+	return createAt(Path(dir, tmpl, f, now))
+}
+
+// createAt makes a new file at path, or path_2, path_3, …, never an
+// existing one.
+func createAt(path string) (string, *os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", nil, err
 	}
@@ -618,7 +640,7 @@ func runDirBase(root, tmpl, group, stage string, tok StageTokens, now time.Time)
 	// An empty {group} / {stage} drops out with one neighbouring separator
 	// (see dropEmpty), so "{date}_{time}_{group}_{stage}" with neither is
 	// "20261009_123456".
-	name := strings.Trim(expand(dropEmpty(tmpl, vals), vals), "_. ")
+	name := trimNameEnds(expand(dropEmpty(tmpl, vals), vals), "_. ")
 	if name == "" {
 		name = now.Format("20060102_150405")
 	}
@@ -665,6 +687,42 @@ func reservedName(w string) bool {
 		return true
 	}
 	return false
+}
+
+// trimNameEnds is strings.Trim(name, cutset) that gives back the "_"
+// sanitize put after a reserved name when the trim took it off again: a
+// template of the device or group name alone ("{host}.log", "{group}") for a
+// device or group "CON" made "CON.log" / "CON" — the console, not a file
+// (review 2026-12-10). Only the first and the last part of the path are
+// touched (the trim reaches no other), and only one the trim made reserved:
+// a name typed reserved into the template itself is left for
+// CheckTemplates to refuse, as before. "_" goes before the part's first dot
+// ("CON_", "CON_.x").
+func trimNameEnds(name, cutset string) string {
+	out := strings.Trim(name, cutset)
+	if out == name {
+		return out
+	}
+	isSep := func(r rune) bool { return r == '/' || r == '\\' }
+	fix := func(part string) string {
+		if j := strings.Index(part, "."); j >= 0 {
+			return part[:j] + "_" + part[j:]
+		}
+		return part + "_"
+	}
+	// The last part.
+	ol, nl := strings.LastIndexFunc(out, isSep)+1, strings.LastIndexFunc(name, isSep)+1
+	if p := out[ol:]; p != "" && reservedName(p) && !reservedName(name[nl:]) {
+		out = out[:ol] + fix(p)
+	}
+	// The first part, when it is another.
+	if of := strings.IndexFunc(out, isSep); of >= 0 {
+		nf := strings.IndexFunc(name, isSep)
+		if p := out[:of]; p != "" && nf >= 0 && reservedName(p) && !reservedName(name[:nf]) {
+			out = fix(p) + out[of:]
+		}
+	}
+	return out
 }
 
 // sanitize makes a device's value usable in a file or folder name: the

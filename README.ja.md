@@ -8,7 +8,7 @@ English version: [README.md](README.md)
 ログ取得・コマンド一括実行・設定変更を並列で行うWindows用ツールです。Tera Term マクロや手作業のログ採取の置き換えを想定しています。
 単一のポータブルexeで動作し、インストール不要です。紹介ページ: https://kojio145.github.io/palaterm/
 
-> **開発状況: v1.10.13（β）。** 動作しますが荒削りな部分があります。Issueでのフィードバック歓迎です。
+> **開発状況: v1.10.14（β）。** 動作しますが荒削りな部分があります。Issueでのフィードバック歓迎です。
 
 ![実行タブ: 4台へコマンドセットを並列実行中](docs/img/run-ja.png)
 
@@ -21,7 +21,7 @@ English version: [README.md](README.md)
 - 🏢 **踏み台対応**: 踏み台サーバ経由の多段接続（SSH公開鍵認証対応: Ed25519/RSA/ECDSA・古い踏み台向けの旧形式DSA・パスフレーズ付き鍵可。OpenSSH の ProxyJump と同じ「SSH トンネル」で、2 段目以降もこの PC の鍵でログイン可。自分の踏み台（最大5段・自分の鍵）は機器リストと別に持ち、機器は「自分の踏み台を通る」だけを持つので、グループの機器一式を鍵抜きで同僚に渡せる。現場では実行・窓ごとに踏み台なしで直接接続も可）
 - 🌐 **GUI に自動ログイン**: FortiGate などの管理画面を PalaTerm の窓で開き、機器のユーザー名・パスワードで自動ログイン（http / https・ポート指定可）。自己署名の証明書は警告を押して進む代わりに初回の証明書を記録して照合。GUI だけの機器も登録可
 - 📊 **表で編集**: Excel のように表の上で複数の機器をまとめて編集（Excel とのコピー・貼り付け、Ctrl+D、連番、元に戻す、検索・置換）。保存までは暗号化した下書きで、エラーの行だけ下書きに残してほかを保存することも可
-- 🤖 **ログイン自動化**: Cisco IOS/ASA・JUNOS・FortiGate・HPE・NEC IX・ALAXALA AX・Yamaha RTX・Linuxサーバなど17種のOSプロファイル内蔵。enable昇格・ページャ無効化まで自動。全プロファイル編集可・自作追加可
+- 🤖 **ログイン自動化**: Cisco IOS/ASA/Firepower・JUNOS・FortiGate・HPE・NEC IX・ALAXALA AX・Yamaha RTX・Linuxサーバなど18種のOSプロファイル内蔵。enable昇格・ページャ無効化まで自動。全プロファイル編集可・自作追加可
 - 📋 **コマンド一括実行**: 名前付きコマンドセットを機器ごとに割当てて一括実行（「表示」で読み取り専用の別窓に開き、端末窓の横で見ながら打てる）
 - 📁 **ログ自動保存**: `{host}_{site}_{role}_{stage}_{date}_{time}.txt` 形式（プレースホルダでカスタム可）
 - 🔍 **ログの grep**: 1 回の実行のログファイルすべて（またはログフォルダ全体）をまとめて検索し、一致した行からログを開ける
@@ -38,7 +38,7 @@ English version: [README.md](README.md)
 - 💻 **対話接続**: 1台にログイン自動化まで済ませてから手動操作に引き継ぐ内蔵ターミナル（xterm.js）。自動ログインなしの接続（Shift+クリック／接続中の「手動に切り替え」）もあり、シリアルでの初期キッティングにも使える
 - 🪟 **並べて接続・同時入力**: 選んだ機器（最大 16 台）の対話窓をボタン 1 つで並べて開き、1 つの窓で打ったキーを同時入力オンの全窓へ送る
 - 🌐 **日本語 / 英語 UI**
-- 🚫 **外部通信ゼロ**: テレメトリなし・自動更新なし。社内ネットワークでの利用を想定した設計
+- 🚫 **テレメトリなし・自動更新なし**: 通信するのは機器（GUI ログインでは機器の Web 画面）だけ。例外は、バージョン情報で「最新版を確認する」「最新版をダウンロード」を押したときの GitHub だけです。社内ネットワークでの利用を想定した設計
 
 ## 動作環境
 
@@ -48,10 +48,14 @@ English version: [README.md](README.md)
 
 ## インストール
 
-不要です。[Releases](../../releases) から `PalaTerm-vX.Y-win64.zip` をダウンロードして展開し、できた `PalaTerm` フォルダごと好きな場所（例: `C:\Tools\PalaTerm`）に置いて、中の `PalaTerm.exe` を実行してください。vault・ログ・書き出しはそのフォルダの中に作られるので、exe の周りが散らかりません。更新用に `PalaTerm.exe` 単体も添付しています（フォルダはそのまま、exe だけ差し替え）。
+不要です。[Releases](../../releases) から `PalaTerm-v<版>-win64.zip` をダウンロードして展開し、できた `PalaTerm` フォルダごと好きな場所（例: `C:\Tools\PalaTerm`）に置いて、中の `PalaTerm.exe` を実行してください。vault・ログ・書き出しはそのフォルダの中に作られるので、exe の周りが散らかりません。更新用に `PalaTerm.exe` 単体も添付しています（フォルダはそのまま、exe だけ差し替え）。
+
+PalaTerm の中から更新するときは、バージョン情報 →「最新版を確認する」→「最新版をダウンロード」→「入れ替えて起動し直す」です（今の exe は `old\` に移り、データはそのまま使えます）。
+
 PalaTerm のデータ（暗号化vault・ログ・書き出しファイル）はすべて exe の隣に作られます。`data\` には vault とその 1 世代前（`.bak`）、
 予約の記録（`schedule-log.json`・`schedule-dirs.json`・`schedule-checked.json`。名前・ID・時刻だけで認証情報は含みません）、
-使用中の印 `palaterm.lock`（開いている PC・ユーザー。終了するとロックが外れます）、内部エラーが起きたときの記録 `error.log` が入ります。
+「作業中を区切る」を押した時刻（`work-cycle.json`。グループ名と時刻だけ）、ロック中に初めて見た SSH のホストキー（`hostkeys-pending.enc`。暗号化。次のロック解除で保管庫へ移します）、
+使用中の印 `palaterm.lock`（開いている PC・ユーザー。終了するとロックが外れます）、内部エラーが起きたときの記録 `error.log` が入ります。「入れ替えて起動し直す」で置き換えた exe は `old\PalaTerm-v<版>.exe` に移ります。
 exe の外に書くのは次の 2 か所だけで、どちらにも機器・認証情報は入りません。
 - `%APPDATA%\PalaTerm.exe\`: 画面（WebView2）のプロファイル。WebView2 ランタイム自身のブラウザキャッシュ（`EBWebView\`）と、この PC で選んだ言語・列幅・文字サイズ・表示の色などの画面の設定です。
 - `%LOCALAPPDATA%\PalaTerm\`: 窓の位置と大きさ（`main-window.json`・`term-window.json`・`gui-window.json`。数値だけ）と、GUI の窓ごとの一時的な WebView2 プロファイル
@@ -60,14 +64,17 @@ exe の外に書くのは次の 2 か所だけで、どちらにも機器・認�
 アンインストールは exe のフォルダを削除するだけです（必要ならこの 2 つのフォルダも削除してください）。
 1 つのフォルダで動く PalaTerm は 1 つだけで、同じフォルダを別のパス（ドライブ文字と UNC パス、別の PC・ユーザー）から開くと、先に開いている間は断られます。
 
-無署名exeのため、初回実行時にMicrosoft Defender SmartScreenの警告が出ることがあります
-（「詳細情報」→「実行」で起動できます）。コード署名は導入予定です。
+現在は未署名です（[SignPath Foundation](https://signpath.org/) の無料コード署名〈[SignPath.io](https://about.signpath.io/) 提供〉を目指しています。[コード署名ポリシー](https://kojio145.github.io/palaterm/code-signing-policy.html)）。
+そのため、初回実行時に Microsoft Defender SmartScreen の警告が出ることがあります（「詳細情報」→「実行」で起動できます）。
+
+未署名の新しい exe のため、ウイルス対策ソフト（Microsoft Defender を含む）が機械学習の判定で検出・隔離することがあります。
+配布物の SHA-256 は Release ノートと GitHub Actions の実行結果に載せており、[docs/BUILD.md](docs/BUILD.md) の手順で同じバイト列を自分でビルドして確かめられます。
 
 ## はじめかた
 
-1. [Releases](../../releases) から `PalaTerm-vX.Y-win64.zip` をダウンロードして展開します。
+1. [Releases](../../releases) から `PalaTerm-v<版>-win64.zip` をダウンロードして展開します。
 2. 展開した `PalaTerm` フォルダの中の `PalaTerm.exe` を起動します。
-3. 初回はマスターパスワードを決めて「作成して開始」を押します。忘れると復元できません。すべてのデータは exe の隣の `data\palaterm_vault.enc`（暗号化データ。vault）に暗号化して保存されます。新しい vault には「サンプル」グループとサンプルのコマンドセットが入っています（見て消しても構いません）。exe を移動したときは、新しい vault を作らず、以前の `data\palaterm_vault.enc` を隣にコピーしてください。
+3. 初回はマスターパスワードを決めて「作成して開始」を押します。忘れると復元できません。すべてのデータは exe の隣の `data\palaterm_vault.enc`（暗号化データ。vault）に暗号化して保存されます。新しい vault には「サンプルグループ」とサンプルのコマンドセットが入っています（見て消しても構いません）。exe を移動したときは、新しい vault を作らず、以前の `data\palaterm_vault.enc` を隣にコピーしてください。
 4. 「機器一覧」タブで「＋ 新規グループ作成」を押し、名前を付けます（例: `lab`）。
 5. 「＋ 機器を追加」を押し、機器名・IPアドレス / ホスト名・接続方式（SSH / Telnet / シリアル）・OSタイプ・認証情報を入れます。踏み台は任意です（「＋ 踏み台を追加」）。Ctrl+Enter で保存できます。保存したら、「実行」タブでグループを選んで機器にチェックを入れ、「⚡ 接続確認のみ」を押すと、ログインできるかすぐ確かめられます。
 6. 「コマンドセット一覧」タブで「＋ セットを追加」を押し、1 行 1 コマンドで入力します（例: `show version`）。そのセットを機器に割り当てます（機器の編集画面か一覧のセル、台数が多ければ「表で編集」）。
@@ -81,7 +88,7 @@ exe の外に書くのは次の 2 か所だけで、どちらにも機器・認�
 
 ## ドキュメント
 
-- [利用マニュアル](docs/manual.html)
+- [利用マニュアル](https://kojio145.github.io/palaterm/manual.html)
 - [使い方ガイド](docs/USAGE.md) / [ビルド手順](docs/BUILD.md)
 - [Code signing policy](https://kojio145.github.io/palaterm/code-signing-policy.html)（コード署名ポリシー）— リリースのビルドと承認の担当・再現可能なビルド・プライバシー
 - [セキュリティレビュー記録](docs/SECURITY.md) — 脆弱性の報告方法は [SECURITY.md](SECURITY.md) を参照

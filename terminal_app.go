@@ -509,13 +509,15 @@ func (t *Term) connect(pw string) {
 	inv.NormalizeGroups()
 	registerProfiles(t.profiles, inv)
 	// Host key pinning: start from the vault's recorded fingerprints. This
-	// child process never writes the vault (the main window owns it), so a
-	// key first seen here is only held for this window's lifetime; it gets
-	// pinned permanently the first time the device runs in the main window.
+	// child process never writes the vault (the main window owns it): a key
+	// first seen here is held for this window's lifetime and reported to the
+	// main window, which records it where the vault has none
+	// (pinChildHostKey; review 2026-12-10 A-3). Every hop's key goes the
+	// same way (one store for the whole chain).
 	t.mu.Lock()
 	hk := seedHostKeys(inv.KnownHostKeys, t.replacedKeys)
 	t.mu.Unlock()
-	t.runner.HostKeys = hk
+	t.runner.HostKeys = &childHostKeys{mem: hk, emit: childLine}
 	var dev *model.Device
 	if i := inv.DeviceIndex(t.deviceArg); i >= 0 {
 		d := inv.Devices[i]
@@ -788,8 +790,19 @@ func (t *Term) attach(exp *runpkg.Expecter, dev *model.Device, settings model.Se
 	// see logstore.Stream.
 	started := time.Now()
 	runDir := workRunDir(settings, d.Group, started)
-	logPath := logstore.UniquePath(filepath.Join(runDir, filepath.Base(logstore.Path(settings.LogDir, settings.LogNameTemplate,
-		logstore.Fields{Host: d.Name, IP: d.Host, OS: d.OSType, Group: d.Group, Site: d.Site, Role: d.Role, Stage: logstore.StageWork, Tokens: settings.StageTokens()}, started))))
+	logPath := filepath.Join(runDir, filepath.Base(logstore.Path(settings.LogDir, settings.LogNameTemplate,
+		logstore.Fields{Host: d.Name, IP: d.Host, OS: d.OSType, Group: d.Group, Site: d.Site, Role: d.Role, Stage: logstore.StageWork, Tokens: settings.StageTokens()}, started)))
+	// The name is taken now with an empty file (O_EXCL), as a batch's is
+	// (logstore.Claim): two windows to one device opened at once both found
+	// the name free and wrote into one file (review 2026-12-10). Removed at
+	// the close if nothing was logged. A file that cannot be created keeps
+	// the old way: the first write reports the error.
+	claimed := false
+	if p, err := logstore.ClaimPath(logPath); err == nil {
+		logPath, claimed = p, true
+	} else {
+		logPath = logstore.UniquePath(logPath)
+	}
 	// The session is recorded in the folder's summary now, not only at the
 	// end: the group's next window (並べて接続 opens them all at once) finds
 	// the folder by its summary and joins it. The entry is completed at
@@ -868,6 +881,9 @@ func (t *Term) attach(exp *runpkg.Expecter, dev *model.Device, settings model.Se
 			runtime.EventsEmit(t.ctx, "term:log-failed", lerr.Error())
 		}
 		if p == "" {
+			if fi, err := os.Stat(logPath); claimed && err == nil && fi.Size() == 0 {
+				_ = os.Remove(logPath) // the empty file claimed at connect time
+			}
 			// Nothing was logged: the session recorded at connect time
 			// comes out of the summary again, and a folder left with no
 			// session at all is dropped, or it shows in 実行履歴 as a run

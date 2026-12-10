@@ -1039,7 +1039,7 @@ function exportBundleDialog(defaultGroup, fromUngrouped) {
     <div class="field" style="margin-top:10px;margin-bottom:0"><label style="font-weight:normal"><input type="checkbox" id="cx-nobc" style="width:auto" ${exportNoBastionCreds() ? "checked" : ""}>
       <span data-tip="${esc(t("機器ごとに登録した踏み台のユーザー名・パスワード・秘密鍵ファイル・鍵のパスフレーズを空欄にして書き出します（踏み台のホストや通り方は残ります）。「自分の踏み台を使う」機器は、もともと踏み台の IP や認証情報が書き出されません。機器自身のユーザー名・パスワードは書き出されます"))}">${esc(t("踏み台の認証情報を含めない（人に渡す用） ⓘ"))}</span></label></div>
     <div class="field" style="margin-top:6px;margin-bottom:0"><label style="font-weight:normal"><input type="checkbox" id="cx-nodev" style="width:auto">
-      <span data-tip="${esc(t("機器のユーザー名・パスワード・enable パスワード・秘密鍵ファイル・鍵のパスフレーズと、グループ既定の認証情報を空欄にして書き出します。受け取った人は読み込んだあとに自分の認証情報を入れます（認証情報の欄が空の行は、既存の機器の今の値を残して読み込まれます）"))}">${esc(t("機器の認証情報を含めない（人に渡す用） ⓘ"))}</span></label></div>
+      <span data-tip="${esc(t("機器のユーザー名・パスワード・enable パスワード・鍵のパスフレーズと、グループ既定の認証情報を空欄にして書き出します（秘密鍵ファイルのパスは残ります）。受け取った人は読み込んだあとに自分の認証情報を入れます（認証情報の欄が空の行は、既存の機器の今の値を残して読み込まれます）"))}">${esc(t("機器の認証情報を含めない（人に渡す用） ⓘ"))}</span></label></div>
     <div style="font-size:12px;margin-top:6px;color:var(--warn)" id="cx-backup-warn" class="hidden">${esc(t("⚠ 認証情報を含めないチェックが入っていると、「全機器」でも完全なバックアップになりません"))}</div>
     <div class="muted" style="font-size:12px;margin-top:8px" id="cx-plain-note">${esc(t("※パスワードも平文で書き出されます。編集後は削除してください。"))}</div>
     <div class="modal-actions"><button class="btn" id="cx-cancel">${esc(t("キャンセル"))}</button>
@@ -1206,7 +1206,10 @@ function importSummaryLines(pv) {
   // Login steps of a profile that type a password at a prompt that does
   // not ask for one (a trap in a shared profile), and devices set to log in
   // with their group's defaults where the group has none (they would fail).
-  if ((s.secretSteps || []).length) lines.push(t("⚠ OSタイプのログイン手順に、パスワード以外のプロンプトへパスワードを送る行があります。内容を確認してください: {g}", { g: s.secretSteps.map(x => typeof x === "string" ? x : `${x.profile || ""} #${x.step ?? "?"} (${x.expect || ""})`).join(" ／ ") }));
+  if ((s.secretSteps || []).length) lines.push(t("⚠ OSタイプのログイン手順に、パスワード以外のプロンプトへパスワードを送る行があります。内容を確認してください: {g}", { g: s.secretSteps.map(x => typeof x === "string" ? terr(x) : `${x.profile || ""} #${x.step ?? "?"} (${x.expect || ""})`).join(" ／ ") }));
+  // Profile steps that type a line read as a change to the device: they go
+  // out on every run without the change confirmation (review 2026-12-10).
+  if ((s.changeSteps || []).length) lines.push(t("⚠ OSタイプの手順に、機器の設定を変更するコマンドを送る行があります。この行は実行のたびに確認なしで送られるので、内容を確認してください: {g}", { g: s.changeSteps.map(terr).join(" ／ ") }));
   const gnc = s.groupNoCreds || s.groupsWithoutCreds || [];
   if (gnc.length) lines.push(t("⚠ 「グループ既定を使う」機器がありますが、そのグループに既定の認証情報がありません（機器自身の認証情報で接続します。読み込み後に「グループ既定の認証情報…」で設定してください）: {g}", { g: gnc.map(x => typeof x === "string" ? x : t("{g}（{n} 台: {d}）", { g: x.group || t("（グループ未設定）"), n: (x.devices || []).length, d: (x.devices || []).slice(0, 5).join(", ") + ((x.devices || []).length > 5 ? " …" : "") })).join(" ／ ") }));
   if ((s.invalid || []).length) lines.push(t("⚠ 内容に問題があるため読み込まない行（{n} 件）: {g}", { n: s.invalid.length, g: s.invalid.map(x => { const i = x.indexOf(": "); return i < 0 ? terr(x) : x.slice(0, i + 2) + terr(x.slice(i + 2)); }).join(" ／ ") }));

@@ -995,6 +995,10 @@ type GridDraft struct {
 	// Moved: rows were moved in the table and their order is not saved yet
 	// (a draft of nothing but a new order is kept for it).
 	Moved bool `json:"moved,omitempty"`
+	// Ordered: the draft was written by a build that records Moved
+	// (v1.10.14 on). A draft without it may hold rows moved before Moved
+	// existed, so the table keeps its order (review 2026-12-10 B).
+	Ordered bool `json:"ordered,omitempty"`
 	// Saved is when the draft was last written (RFC 3339).
 	Saved string `json:"saved,omitempty"`
 }

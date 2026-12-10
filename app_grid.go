@@ -87,6 +87,7 @@ func (a *App) SaveGridDraft(scope string, d model.GridDraft) error {
 			a.inv.GridDrafts = map[string]model.GridDraft{}
 		}
 		d.Saved = time.Now().Format(time.RFC3339)
+		d.Ordered = true
 		a.inv.GridDrafts[scope] = d
 	}
 	a.mu.Unlock()

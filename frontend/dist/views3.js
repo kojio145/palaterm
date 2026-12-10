@@ -509,6 +509,10 @@ async function compareRuns() {
       <div style="font-size:12px;margin-top:4px">${esc(t("外部フォルダの機器名はファイル名から日付・時刻と作業の語（前／後・作業前ログ など）を除いて読み取っています。A と B で名前が違うときは、ファイル名をそろえてください"))}</div></div>`;
     histState.cmpNote = { key, html };
     show(html);
+    // A comparison of another A / B still running when this one started
+    // is dropped (seq): its 比較中 mark goes too, or that pair's 比較する
+    // stayed off (review 2026-12-10).
+    finish();
     return;
   }
   // Strict verdict: the setting lines typed during the work (its logs) are
