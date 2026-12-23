@@ -883,10 +883,12 @@ type Summary struct {
 	// CredsKept lists existing devices whose row left some credentials
 	// empty and that therefore kept their own (see keepCredentials).
 	CredsKept []string `json:"credsKept"`
-	// CredsNewHost lists those of CredsKept whose row also points the
-	// device somewhere else (host, port, connection method or serial
-	// port): the kept password would go to the new address, so the import
-	// screen shows it as a warning ("name: old → new", review 2026-11-23).
+	// CredsNewHost lists those of CredsKept — and, from v1.10.16, devices
+	// that log in with their group's kept credentials — whose row also
+	// points the device somewhere else (host, port, connection method,
+	// serial port, jump hosts, a 予備の経路): the kept password would go
+	// to the new address, so the import screen shows it as a warning
+	// ("name: old → new", review 2026-11-23).
 	CredsNewHost []string `json:"credsNewHost"`
 	// SecretSteps lists the bundle's profile steps that send {password} or
 	// {enable} to something other than a password prompt ("profile: ログイン
@@ -1160,6 +1162,18 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 		s.Devices++ // rows actually imported (skipped ones are listed apart)
 		if credsKept {
 			s.CredsKept = append(s.CredsKept, label)
+		}
+		// A device that logs in with its group's defaults sends this
+		// PalaTerm's group password where the row points, too (the group
+		// keeps its own unless the bundle's overwrite them).
+		groupKept := !credsKept && strings.TrimSpace(kept.Name) != "" && d.UseGroupCreds && !d.CLIOff &&
+			groups[d.Group] && inv.Group(d.Group).HasCreds()
+		if groupKept && opt.OverwriteShared {
+			if g, has := credsFor(d.Group); has && g.HasCreds() {
+				groupKept = false
+			}
+		}
+		if credsKept || groupKept {
 			if newHost := movedTo(d, kept); newHost != "" {
 				s.CredsNewHost = append(s.CredsNewHost, label+": "+newHost)
 			}

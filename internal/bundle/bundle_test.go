@@ -688,6 +688,39 @@ func TestBundleCarriesOtherRoutes(t *testing.T) {
 	}
 }
 
+// A device that logs in with its group's defaults: the group's password
+// goes where the row points, and the confirmation says so when that moved.
+func TestGroupCredsNewHost(t *testing.T) {
+	mk := func() *model.Inventory {
+		return &model.Inventory{
+			DeviceGroups: []model.DeviceGroup{{Name: "lab", Username: "ops", Password: "gp"}},
+			Devices: []model.Device{{ID: "d1", Name: "lab-rt1", Group: "lab", Host: "192.0.2.1", Conn: model.ConnSSH, OSType: "cisco-ios", UseGroupCreds: true}},
+		}
+	}
+	row := model.Device{Name: "lab-rt1", Group: "lab", Host: "192.0.2.1", Conn: model.ConnSSH, OSType: "cisco-ios", UseGroupCreds: true}
+	if p := Preview(mk(), Contents{Devices: []model.Device{row}}, Options{}); len(p.CredsNewHost) != 0 || len(p.Invalid) != 0 {
+		t.Errorf("same place: %v %v", p.CredsNewHost, p.Invalid)
+	}
+	row.Host = "192.0.2.50"
+	c := Contents{Devices: []model.Device{row}}
+	if p := Preview(mk(), c, Options{}); len(p.CredsNewHost) != 1 || !strings.Contains(p.CredsNewHost[0], "192.0.2.50") || len(p.CredsKept) != 0 {
+		t.Errorf("moved: %v kept %v", p.CredsNewHost, p.CredsKept)
+	}
+	// The bundle's own group credentials replace this PalaTerm's: nothing kept.
+	c.Manifest.Groups = []model.DeviceGroup{{Name: "lab", Username: "ops", Password: "new"}}
+	if p := Preview(mk(), c, Options{OverwriteShared: true}); len(p.CredsNewHost) != 0 {
+		t.Errorf("overwritten group: %v", p.CredsNewHost)
+	}
+	if p := Preview(mk(), c, Options{}); len(p.CredsNewHost) != 1 {
+		t.Errorf("group kept beside the bundle's: %v", p.CredsNewHost)
+	}
+	// A new device in the group is not a moved one.
+	row.Name = "lab-rt9"
+	if p := Preview(mk(), Contents{Devices: []model.Device{row}}, Options{}); len(p.CredsNewHost) != 0 {
+		t.Errorf("new device: %v", p.CredsNewHost)
+	}
+}
+
 func TestApplyOtherRoutes(t *testing.T) {
 	routes := []model.AltRoute{{Name: "LAN 側", Host: "192.0.2.129",
 		Bastions: []model.Bastion{{Method: model.BastionTelnet, Host: "192.0.2.2", Username: "ops", Password: "bp"}}}}

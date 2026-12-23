@@ -1586,7 +1586,10 @@ function editDevice(dev, preGroup, template, nextOf) {
       if (typeof App().ClearHopHostKeys !== "function") { toast(t("この版では踏み台のホストキーを忘れる操作がありません"), "err"); return; }
       const ok = await subConfirm(esc(t("機器「{n}」の踏み台 {k} 段目のホストキーの記録を消します。次の接続で新しい鍵を記録します。踏み台を交換した／OS を再インストールした場合だけ続けてください。心当たりがなければ、なりすましの可能性があるため続けずネットワーク管理者に確認してください。", { n: dev.name, k: i + 1 })), t("踏み台を交換したので忘れる"), t("キャンセル"));
       if (!ok) return;
-      try { await App().ClearHopHostKeys(dev.id, i); toast(t("踏み台のホストキーを忘れました。次の接続で新しい鍵を記録します"), "ok"); }
+      // The chain as connected has the own jump hosts in front (one even
+      // when none is registered), as the saved device goes through them.
+      const own = dev.useMyBastion ? Math.max(1, (INV.myBastions || []).filter(x => x.host).length) : 0;
+      try { await App().ClearHopHostKeys(dev.id, own + i); toast(t("踏み台のホストキーを忘れました。次の接続で新しい鍵を記録します"), "ok"); }
       catch (e) { toast(terr(e), "err"); }
     });
     bhost.querySelectorAll(".b-key-pick").forEach(btn => btn.onclick = async () => {

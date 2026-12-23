@@ -5,7 +5,7 @@
 const App = () => window.go.main.App;
 const rt = () => window.runtime;
 
-const APP_VERSION = "1.10.15";
+const APP_VERSION = "1.10.16";
 const APP_AUTHOR = "KJO";
 
 // ---- small helpers ----
@@ -1126,6 +1126,9 @@ function showCtxMenu(items, e) {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = label;
+    // The keyboard stays where it was (a cell of the table editor, a text
+    // field): the button would take it and be removed with the menu.
+    b.onmousedown = ev => ev.preventDefault();
     b.onclick = () => { closeCtxMenu(); fn(); };
     ctxMenu.appendChild(b);
   });
