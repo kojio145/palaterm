@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -122,6 +123,23 @@ func MismatchedHostKey(err error) string {
 		return m.Name
 	}
 	return MismatchedHostKeyIn(err.Error())
+}
+
+// noCredentialError is a dial that failed without a login being refused:
+// the connection ended before the key exchange was through (nothing of the
+// user's was sent), or after the login had passed (the shell not opened).
+// The error reads as the one it wraps.
+type noCredentialError struct{ err error }
+
+func (e *noCredentialError) Error() string { return e.err.Error() }
+func (e *noCredentialError) Unwrap() error { return e.err }
+
+// NoCredentialRefused reports a failed dial that did not have a user name,
+// password or key turned down: dialing again is no step toward a lockout
+// (the runner's second try at a jump host that was full, hopgate.go).
+func NoCredentialRefused(err error) bool {
+	var n *noCredentialError
+	return errors.As(err, &n)
 }
 
 // MismatchedHostKeyIn is MismatchedHostKey for the error's text.
@@ -264,14 +282,27 @@ func dialSSH(host string, port int, user, password string, auth model.AuthMethod
 	if err != nil {
 		return nil, err
 	}
+	// keyed: the key exchange got as far as the host key. A dial that ends
+	// before that sent no credential (NoCredentialRefused).
+	var keyed atomic.Bool
+	if check := cfg.HostKeyCallback; check != nil {
+		cfg.HostKeyCallback = func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			keyed.Store(true)
+			return check(hostname, remote, key)
+		}
+	}
 	client, conn, err := dialSSHClient(addr, cfg, timeout)
 	if err != nil {
-		return nil, sshDialError(addr, err, user, auth, opts)
+		err = sshDialError(addr, err, user, auth, opts)
+		if !keyed.Load() {
+			err = &noCredentialError{err}
+		}
+		return nil, err
 	}
 	s, err := startShell(client, opts)
 	if err != nil {
 		client.Close()
-		return nil, err
+		return nil, &noCredentialError{err} // logged in: the login was not what failed
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		s.Close()

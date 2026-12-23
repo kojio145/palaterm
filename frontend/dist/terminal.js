@@ -796,6 +796,10 @@ async function bootTerminalWindow() {
   const titleEl = document.getElementById("tw-title");
 
   rt().EventsOn("term:data", ev => { term.write(b64ToBytes(ev.data)); });
+  // The usual route is down: the window goes on to a 予備の経路 and says so.
+  rt().EventsOn("term:route", label => {
+    term.write("\r\n\x1b[33m" + t("[通常の経路で接続できなかったため、{r} で接続します]", { r: terr(label) }) + "\x1b[0m\r\n");
+  });
   // Connection progress: "接続中… (n/m秒)" until ready or closed.
   let connecting = true;
   rt().EventsOn("term:progress", ev => {
@@ -832,7 +836,7 @@ async function bootTerminalWindow() {
     stateEl.className = "pill ok";
     reconnectBtn.classList.add("hidden");
     breakBtn.classList.toggle("hidden", ev.conn !== "serial");
-    titleEl.textContent = `${ev.group ? ev.group + " / " : ""}${ev.device}  ${ev.host} / ${ev.conn}` + (ev.hops ? `  ${t("踏み台 {n} 段経由", { n: ev.hops })}` : "") + (ev.manual ? `  ${t("（自動ログインなし）")}` : "");
+    titleEl.textContent = `${ev.group ? ev.group + " / " : ""}${ev.device}  ${ev.host} / ${ev.conn}` + (ev.hops ? `  ${t("踏み台 {n} 段経由", { n: ev.hops })}` : "") + (ev.route ? `  ${t("予備の経路: {r}", { r: terr(ev.route) })}` : "") + (ev.manual ? `  ${t("（自動ログインなし）")}` : "");
     setOSTitle(ev.device, ev.host, "", ev.group || "");
     // A console opened by hand shows nothing until the device answers; say
     // which port this is and what to do, so a wrong COM port or baud rate

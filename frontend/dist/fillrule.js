@@ -900,7 +900,7 @@ function fillConfirm(okNames, skipped, warnings, scope, stage, extraNote) {
         <b class="clip">${marked(n) ? `<span${n === sel ? "" : ' style="color:var(--warn)"'}>⚠</span> ` : ""}${esc(n)}</b><span style="font-size:12px;opacity:.85;white-space:nowrap">${esc(t("{n} 行", { n: cmdsOf(n).length }))}</span></div>`).join("");
       const d = runDev(sel);
       const hs = hitsOf(sel);
-      node.querySelector("#fc-cmds").innerHTML = `<div style="margin-bottom:8px"><b>${esc(t("{d}（{h}）に送るコマンド", { d: sel, h: d ? d.host : "" }))}</b>
+      node.querySelector("#fc-cmds").innerHTML = `<div style="margin-bottom:8px"><b>${esc(d && d.host ? t("{d}（{h}）に送るコマンド", { d: sel, h: d.host }) : t("{d} に送るコマンド", { d: sel }))}</b>
         ${by[sel] && by[sel].fill ? "" : ` <span class="muted" style="font-size:12px">${esc(t("変数なしのセット"))}</span>`}</div>
         ${notesOf(sel).map(x => `<div class="fc-note" style="color:var(--warn);font-size:12px;margin-bottom:6px">⚠ ${esc(terr(x))}</div>`).join("")}
         <div class="mono" style="font-size:12.5px;white-space:pre;line-height:1.75">${cmdsOf(sel).map((c, i) => {

@@ -69,6 +69,18 @@ type Manifest struct {
 	// were left out on export (機器の認証情報を含めない): the receiving
 	// PalaTerm keeps the credentials it has for a device the bundle updates.
 	DeviceCredsOmitted bool `json:"deviceCredsOmitted,omitempty"`
+	// AltRoutes carries the devices' 予備の経路, which devices.csv has no
+	// columns for (jump host passwords in clear text, like the CSV's).
+	// Absent in bundles from before v1.10.15.
+	AltRoutes []DeviceRoutes `json:"altRoutes,omitempty"`
+}
+
+// DeviceRoutes is one device's 予備の経路 in the manifest, by the device's
+// group and name (what a bundle matches a device by).
+type DeviceRoutes struct {
+	Group  string           `json:"group,omitempty"`
+	Name   string           `json:"name"`
+	Routes []model.AltRoute `json:"routes"`
 }
 
 // Contents is what a bundle carries, in memory.
@@ -185,6 +197,23 @@ func keepCredentials(d *model.Device, cur model.Device, groupKept bool) bool {
 		fill(&b.Password, cb.Password)
 		fill(&b.KeyFile, cb.KeyFile)
 		fill(&b.KeyPassphrase, cb.KeyPassphrase)
+	}
+	// The other routes' jump hosts (予備の経路), the same way: the route at
+	// the same position with the same address, hop by hop.
+	for r := range d.AltRoutes {
+		if r >= len(cur.AltRoutes) || !strings.EqualFold(d.AltRoutes[r].Host, cur.AltRoutes[r].Host) {
+			continue
+		}
+		hops, chops := d.AltRoutes[r].Bastions, cur.AltRoutes[r].Bastions
+		for j := range hops {
+			if j >= len(chops) || !strings.EqualFold(hops[j].Host, chops[j].Host) {
+				continue
+			}
+			fill(&hops[j].Username, chops[j].Username)
+			fill(&hops[j].Password, chops[j].Password)
+			fill(&hops[j].KeyFile, chops[j].KeyFile)
+			fill(&hops[j].KeyPassphrase, chops[j].KeyPassphrase)
+		}
 	}
 	return kept
 }
@@ -614,6 +643,11 @@ func Write(dir string, c Contents, app string) (string, error) {
 		// empty; the manifest says they were left out on purpose.
 		DeviceCredsOmitted: c.Manifest.DeviceCredsOmitted,
 	}
+	for _, d := range c.Devices {
+		if len(d.AltRoutes) > 0 {
+			m.AltRoutes = append(m.AltRoutes, DeviceRoutes{Group: d.Group, Name: d.Name, Routes: d.AltRoutes})
+		}
+	}
 	text, err := csvio.ExportLang(c.Devices, c.Lang)
 	if err != nil {
 		return "", err
@@ -716,6 +750,18 @@ func Read(manifestPath string) (Contents, error) {
 		}
 		if c.Devices, c.MissingColumns, c.KeptColumns, err = csvio.ImportKept(string(text)); err != nil {
 			return c, fmt.Errorf("機器CSV: %w", err)
+		}
+		// 予備の経路 travel in the manifest: back onto the first row with
+		// that group and name.
+		for _, r := range c.Manifest.AltRoutes {
+			for i := range c.Devices {
+				if d := &c.Devices[i]; d.Group == r.Group && d.Name == r.Name {
+					if len(d.AltRoutes) == 0 {
+						d.AltRoutes = r.Routes
+					}
+					break
+				}
+			}
 		}
 	}
 	for _, ref := range c.Manifest.CommandSets {
@@ -1068,9 +1114,15 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 		// them (checked before Validate, which looks at the username).
 		credsKept, osKept := false, false
 		var kept model.Device
+		fileRoutes := d.AltRoutes // the file's own (not ones kept below)
 		if i, ok := devByKey[devKey(d)]; ok && !inFile[devKey(d)] {
 			osKept = keepCol["osType"]
 			kept = inv.Devices[i]
+			// A file without 予備の経路 (a CSV has no column for them, a
+			// bundle from before v1.10.15) leaves the device's as they are.
+			if len(d.AltRoutes) == 0 {
+				d.AltRoutes = kept.AltRoutes
+			}
 			// Columns the file does not have keep the device's values
 			// (review 2026-12-04 A-8), before the checks below see them.
 			if keepMissing(&d, kept, keepCol) {
@@ -1080,6 +1132,11 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 		}
 		if err := inv.ValidateIn(&d); err != nil {
 			s.Invalid = append(s.Invalid, label+": "+err.Error())
+			continue
+		}
+		// An empty cell does not blank the address the device has.
+		if strings.TrimSpace(kept.Host) != "" && d.HostMissing() {
+			s.Invalid = append(s.Invalid, label+": "+model.HostBlankedMsg)
 			continue
 		}
 		if inFile[devKey(d)] {
@@ -1092,11 +1149,30 @@ func Apply(inv *model.Inventory, c Contents, opt Options) (Summary, []profile.Pr
 				s.JumpCommands = append(s.JumpCommands, label+": "+b.JumpCommand)
 			}
 		}
+		// The file's 予備の経路 too: typed on a hop when the usual route is down.
+		for n, r := range fileRoutes {
+			for _, b := range r.Bastions {
+				if strings.TrimSpace(b.JumpCommand) != "" {
+					s.JumpCommands = append(s.JumpCommands, fmt.Sprintf("%s（予備の経路%d）: %s", label, n+1, b.JumpCommand))
+				}
+			}
+		}
 		s.Devices++ // rows actually imported (skipped ones are listed apart)
 		if credsKept {
 			s.CredsKept = append(s.CredsKept, label)
 			if newHost := movedTo(d, kept); newHost != "" {
 				s.CredsNewHost = append(s.CredsNewHost, label+": "+newHost)
+			}
+			// A 予備の経路 the file brings is another place the kept
+			// password goes to, once the usual route is down.
+			for n := range fileRoutes {
+				var was model.Device
+				if n < len(kept.AltRoutes) {
+					was = kept.ViaRoute(n + 1)
+				}
+				if newHost := movedTo(d.ViaRoute(n+1), was); newHost != "" {
+					s.CredsNewHost = append(s.CredsNewHost, fmt.Sprintf("%s（予備の経路%d）: %s", label, n+1, strings.TrimSpace(newHost)))
+				}
 			}
 		}
 		// A kept OS type is this inventory's key already, not the file's.

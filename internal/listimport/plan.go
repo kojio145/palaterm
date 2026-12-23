@@ -116,6 +116,8 @@ type PlanRow struct {
 	Cells      []Cell   `json:"cells"`
 	Note       string   `json:"note,omitempty"`
 	Errors     []string `json:"errors"`
+	// Warns are said on the row without stopping it (no address yet).
+	Warns []string `json:"warns,omitempty"`
 	// Exclusion is the condition that left the row out (the page words it).
 	Exclusion *model.ImportCond `json:"exclusion,omitempty"`
 	// RuleSkip: the rule leaves the row out (an exclusion or no name) —
@@ -311,6 +313,26 @@ func BuildPlan(inv *model.Inventory, conv *Converted, r *model.ImportRule, opt O
 		fr.pr.Link, fr.pr.MatchBy, fr.pr.MatchName = inv.Devices[i].ID, by, inv.Devices[i].Name
 	}
 	resolved := map[*fileRow]bool{}
+	// A row the user set to 新規 turns its proposal down: the device it was
+	// offered by a loose match (the address alone, the name's spelling) is
+	// not offered to the rows after it. Until v1.10.14 it went to the next
+	// row with the same address, and that row's 新規 passed it to the one
+	// after — one choice per row, down the whole list.
+	declined := map[*fileRow]bool{}
+	blocked := map[int]bool{}
+	open := func(l []int) []int {
+		var out []int
+		for _, i := range l {
+			if !blocked[i] {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	// An address several rows of the file have says nothing about which of
+	// them a device at that address is: no proposal by it. Counted over the
+	// rows still unmatched when the address pass starts (below).
+	hostRows := map[string]int{}
 
 	// The user's own choices first: a device picked by hand is taken before
 	// any guess can claim it. Picked twice: the later row says so instead
@@ -322,7 +344,10 @@ func BuildPlan(inv *model.Inventory, conv *Converted, r *model.ImportRule, opt O
 			continue
 		}
 		switch d.Link {
-		case "new", "skip":
+		case "new":
+			fr.pr.Link = d.Link
+			declined[fr] = true // walks the passes below for what it turns down
+		case "skip":
 			fr.pr.Link = d.Link
 			resolved[fr] = true
 		default:
@@ -355,21 +380,39 @@ func BuildPlan(inv *model.Inventory, conv *Converted, r *model.ImportRule, opt O
 			}
 			// The loose list holds the exact ones too: several of either
 			// is a choice for the user.
-			return free(byNorm[normName(fr.dev.Name, r.Match)]), "norm"
+			return open(free(byNorm[normName(fr.dev.Name, r.Match)])), "norm"
 		},
 		func(fr *fileRow) ([]int, string) {
-			if fr.dev.Host == "" {
+			if fr.dev.Host == "" || hostRows[strings.ToLower(fr.dev.Host)] > 1 {
 				return nil, ""
 			}
-			return free(byHost[strings.ToLower(fr.dev.Host)]), "ip"
+			return open(free(byHost[strings.ToLower(fr.dev.Host)])), "ip"
 		},
 	}
-	for _, pass := range passes {
+	for pi, pass := range passes {
+		if pi == len(passes)-1 { // the address pass
+			for _, fr := range rows {
+				if h := strings.ToLower(fr.dev.Host); h != "" && !resolved[fr] {
+					hostRows[h]++
+				}
+			}
+		}
 		for _, fr := range rows {
 			if resolved[fr] {
 				continue
 			}
 			c, by := pass(fr)
+			if declined[fr] {
+				// Where the row would have been matched, it stops; a
+				// single loose match is what it turned down.
+				if len(c) == 1 && (by == "norm" || by == "ip") {
+					blocked[c[0]] = true
+				}
+				if len(c) > 0 {
+					resolved[fr] = true
+				}
+				continue
+			}
 			switch {
 			case len(c) == 1:
 				link(fr, c[0], by)
@@ -538,6 +581,13 @@ func (c choices) osKey(v string) string {
 	return v
 }
 
+// hostMissingWarn is said on a row whose device is written without an
+// address: imported all the same, connected to once it has one.
+const hostMissingWarn = "IPアドレスが空です。取り込めますが、入力するまで接続できません"
+
+// hostBlankedErr: the row would empty the address of a device that has one.
+const hostBlankedErr = "ファイルの IPアドレスが空です。登録済みの IPアドレスは空にできません（今の値を残すか、ファイルに IPアドレスを入れてください）"
+
 // planCells fills a row's cells, status and the device it writes.
 func planCells(inv *model.Inventory, known choices, fr *fileRow, keys []string, dec Decision) {
 	pr := fr.pr
@@ -588,6 +638,9 @@ func planCells(inv *model.Inventory, known choices, fr *fileRow, keys []string, 
 		}
 		if err := inv.ValidateIn(&d); err != nil {
 			pr.Errors = append(pr.Errors, err.Error())
+		}
+		if d.HostMissing() {
+			pr.Warns = append(pr.Warns, hostMissingWarn)
 		}
 		pr.Status, pr.dev, pr.Changes = "add", &d, true
 		return
@@ -690,9 +743,18 @@ func planCells(inv *model.Inventory, known choices, fr *fileRow, keys []string, 
 		pr.Errors = append(pr.Errors, hopGapMsg(gap, next))
 	}
 	d.ID, d.Group = cur.ID, cur.Group
+	d.AltRoutes = cur.AltRoutes // not in any list: the device keeps its 予備の経路
 	stamp(pr, fr, inv.ImportRecords[cur.ID].Base, lost)
 	if err := inv.ValidateIn(&d); err != nil {
 		pr.Errors = append(pr.Errors, err.Error())
+	}
+	switch {
+	case d.HostMissing() && strings.TrimSpace(cur.Host) != "":
+		// The file's empty cell would blank the address the device has:
+		// refused as before v1.10.15 (when no device could be without one).
+		pr.Errors = append(pr.Errors, hostBlankedErr)
+	case d.HostMissing():
+		pr.Warns = append(pr.Warns, hostMissingWarn)
 	}
 	pr.Name, pr.Host, pr.Site = d.Name, d.Host, d.Site
 	switch {

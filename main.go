@@ -41,13 +41,18 @@ func main() {
 	// over serial, a device with no password yet, an unexpected screen);
 	// --label is the name the window shows (the ID means nothing to a person).
 	if len(os.Args) >= 3 && os.Args[1] == "--connect" {
-		manual, direct, label := false, false, ""
+		manual, direct, label, route := false, false, "", 0
 		for i := 3; i < len(os.Args); i++ {
 			switch os.Args[i] {
 			case "--manual":
 				manual = true
 			case "--direct":
 				direct = true
+			case "--route":
+				if i+1 < len(os.Args) {
+					route, _ = strconv.Atoi(os.Args[i+1])
+					i++
+				}
 			case "--label":
 				if i+1 < len(os.Args) {
 					label = os.Args[i+1]
@@ -55,7 +60,7 @@ func main() {
 				}
 			}
 		}
-		runTerminalWindow(os.Args[2], label, manual, direct)
+		runTerminalWindow(os.Args[2], label, manual, direct, route)
 		return
 	}
 	// GUI window: "--gui" (a device's web GUI, logged in; what to open
@@ -327,14 +332,18 @@ func runMainApp() {
 	}
 }
 
-func runTerminalWindow(device, label string, manual, direct bool) {
+func runTerminalWindow(device, label string, manual, direct bool, route int) {
 	t := NewTerm(device, label, manual, direct)
+	t.route = route
 	title := "PalaTerm - " + t.label
 	if manual {
 		title += " - " + winWord("手動接続", "manual")
 	}
 	if direct {
 		title += " - " + winWord("踏み台なし", "no jump host")
+	}
+	if route > 0 {
+		title += " - " + winWord("予備の経路", "backup route") + strconv.Itoa(route)
 	}
 	// The size the last terminal window was closed at (see rememberSize).
 	w, h := termWin.W, termWin.H

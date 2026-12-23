@@ -627,3 +627,107 @@ func TestPreviewLeavesInventoryAlone(t *testing.T) {
 		t.Error("preview changed the real device")
 	}
 }
+
+// v1.10.15: a new device is imported without an address; an empty cell does
+// not blank the address a device already has.
+func TestApplyEmptyAddress(t *testing.T) {
+	inv := &model.Inventory{Devices: []model.Device{
+		{ID: "d1", Name: "lab-sw1", Group: "lab", Host: "192.0.2.11", Conn: model.ConnSSH, OSType: "cisco-ios"},
+	}}
+	c := Contents{Devices: []model.Device{
+		{Name: "lab-sw1", Group: "lab", Host: "", Conn: model.ConnSSH, OSType: "cisco-ios"},
+		{Name: "lab-sw2", Group: "lab", Host: "", Conn: model.ConnSSH, OSType: "cisco-ios"},
+	}}
+	s, _ := Apply(inv, c, Options{})
+	if len(s.Invalid) != 1 || !strings.Contains(s.Invalid[0], "lab-sw1") || !strings.Contains(s.Invalid[0], model.HostBlankedMsg) {
+		t.Errorf("invalid = %v", s.Invalid)
+	}
+	if inv.Devices[0].Host != "192.0.2.11" {
+		t.Errorf("lab-sw1 host = %q, want kept", inv.Devices[0].Host)
+	}
+	if s.DevicesNew != 1 || len(inv.Devices) != 2 || inv.Devices[1].Name != "lab-sw2" || inv.Devices[1].Host != "" {
+		t.Errorf("new=%d devices=%+v", s.DevicesNew, inv.Devices)
+	}
+}
+
+// 予備の経路 (v1.10.15): a file without them (a CSV, an older bundle) leaves
+// the device's as they are; a file with them replaces them, and a hop whose
+// login the file leaves empty (共有用) keeps the one the device has.
+// A bundle carries 予備の経路 (in its manifest: devices.csv has no columns
+// for them), and leaves the jump hosts' logins out when asked to.
+func TestBundleCarriesOtherRoutes(t *testing.T) {
+	inv := &model.Inventory{Devices: []model.Device{
+		{ID: "d1", Name: "lab-rt1", Group: "lab", Host: "192.0.2.1", Conn: model.ConnSSH, OSType: "cisco-ios",
+			AltRoutes: []model.AltRoute{{Name: "LAN 側", Host: "192.0.2.129", Conn: model.ConnTelnet, Port: 2323, UseMyBastion: true,
+				Bastions: []model.Bastion{{Method: model.BastionTelnet, Host: "192.0.2.2", Username: "ops", Password: "bp"}}}}},
+		{ID: "d2", Name: "lab-rt2", Group: "lab", Host: "192.0.2.3", Conn: model.ConnSSH, OSType: "cisco-ios"},
+	}}
+	for _, strip := range []bool{false, true} {
+		mp, err := Write(t.TempDir(), Select(inv, "", strip), "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := Read(mp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.Devices) != 2 || len(c.Devices[0].AltRoutes) != 1 || len(c.Devices[1].AltRoutes) != 0 {
+			t.Fatalf("strip=%v: devices = %+v", strip, c.Devices)
+		}
+		r := c.Devices[0].AltRoutes[0]
+		if r.Name != "LAN 側" || r.Host != "192.0.2.129" || r.Conn != model.ConnTelnet || r.Port != 2323 || !r.UseMyBastion ||
+			len(r.Bastions) != 1 || r.Bastions[0].Host != "192.0.2.2" {
+			t.Errorf("strip=%v: route = %+v", strip, r)
+		}
+		if got := r.Bastions[0].Password; (got == "") != strip {
+			t.Errorf("strip=%v: jump host password = %q", strip, got)
+		}
+		if data, _ := os.ReadFile(mp); strip && strings.Contains(string(data), `"bp"`) {
+			t.Errorf("the manifest carries the jump host password")
+		}
+	}
+}
+
+func TestApplyOtherRoutes(t *testing.T) {
+	routes := []model.AltRoute{{Name: "LAN 側", Host: "192.0.2.129",
+		Bastions: []model.Bastion{{Method: model.BastionTelnet, Host: "192.0.2.2", Username: "ops", Password: "bp"}}}}
+	inv := &model.Inventory{Devices: []model.Device{
+		{ID: "d1", Name: "lab-rt1", Group: "lab", Host: "192.0.2.1", Conn: model.ConnSSH, OSType: "cisco-ios", AltRoutes: routes},
+	}}
+	c := Contents{Devices: []model.Device{{Name: "lab-rt1", Group: "lab", Host: "192.0.2.1", Conn: model.ConnSSH, OSType: "cisco-ios", Site: "lab-site"}}}
+	if s, _ := Apply(inv, c, Options{}); len(s.Invalid) != 0 {
+		t.Fatalf("invalid = %v", s.Invalid)
+	}
+	if d := inv.Devices[0]; d.Site != "lab-site" || len(d.AltRoutes) != 1 || d.AltRoutes[0].Bastions[0].Password != "bp" {
+		t.Errorf("after a file without routes: %+v", d)
+	}
+	c.Devices[0].AltRoutes = []model.AltRoute{{Name: "LAN", Host: "192.0.2.129",
+		Bastions: []model.Bastion{{Method: model.BastionTelnet, Host: "192.0.2.2", JumpCommand: "telnet {host}"}}}}
+	s, _ := Apply(inv, c, Options{})
+	if len(s.Invalid) != 0 {
+		t.Fatalf("invalid = %v", s.Invalid)
+	}
+	// A jump command of the file's route is listed for the confirmation.
+	if len(s.JumpCommands) != 1 || !strings.Contains(s.JumpCommands[0], "予備の経路1") || !strings.Contains(s.JumpCommands[0], "telnet {host}") {
+		t.Errorf("jump commands = %v", s.JumpCommands)
+	}
+	// The route is where it was: the kept logins go nowhere new.
+	if len(s.CredsNewHost) != 0 {
+		t.Errorf("same route: creds new host = %v", s.CredsNewHost)
+	}
+	// A route to another address, and one more: the kept logins would go
+	// there once the usual route is down, and the confirmation says so.
+	inv.Devices[0].Username, inv.Devices[0].Password = "ops", "dp"
+	moved := Contents{Devices: []model.Device{c.Devices[0]}}
+	moved.Devices[0].AltRoutes = []model.AltRoute{
+		{Name: "LAN", Host: "192.0.2.130", Bastions: c.Devices[0].AltRoutes[0].Bastions},
+		{Host: "192.0.2.131", Conn: model.ConnTelnet}}
+	if p := Preview(inv, moved, Options{}); len(p.CredsNewHost) != 2 ||
+		!strings.Contains(p.CredsNewHost[0], "予備の経路1") || !strings.Contains(p.CredsNewHost[0], "192.0.2.130") ||
+		!strings.Contains(p.CredsNewHost[1], "予備の経路2") || !strings.Contains(p.CredsNewHost[1], "192.0.2.131") {
+		t.Errorf("moved routes: creds new host = %v", p.CredsNewHost)
+	}
+	if r := inv.Devices[0].AltRoutes; len(r) != 1 || r[0].Name != "LAN" || r[0].Bastions[0].Username != "ops" || r[0].Bastions[0].Password != "bp" {
+		t.Errorf("after a file with routes: %+v", r)
+	}
+}

@@ -83,6 +83,15 @@ type expecter struct {
 	// (jumpToKey): what a hop's "command not found" must name to be the
 	// jump failing (see jumpFailLine).
 	jumpCmd string
+	// hopHeadSSH / hopMark / hopMarked: see setHopHead, setHopMark.
+	hopHeadSSH bool
+	hopMark    int
+	hopMarked  bool
+	// hopsDone: the last jump host is passed (setHopsDone).
+	hopsDone bool
+	// jumped: a jump command was typed (setJumpTyped), the last one at jumpAt.
+	jumped bool
+	jumpAt int
 	// hostKeyUntil, until that time, has Expect answer the host-key
 	// question of a hop's ssh that came too late for jumpToKey to see (see
 	// watchHostKey). Zero: not watched.
@@ -346,6 +355,7 @@ func (e *expecter) setJumpTyped(cmd string) {
 		words = append(words, f)
 	}
 	e.mu.Lock()
+	e.jumpAt, e.jumped = e.dropped+e.transcript.Len(), true
 	e.jumpCmd = strings.Join(words, " ")
 	e.mu.Unlock()
 }
@@ -418,6 +428,67 @@ func (e *expecter) Mark() int {
 	e.headMark = e.dropped + e.transcript.Len()
 	e.head.Reset()
 	return e.headMark
+}
+
+// setHopHead notes, before the jump hosts are walked, whether the first
+// one was logged into by the transport (SSH) — its login cannot be what
+// fails from here on.
+func (e *expecter) setHopHead(ssh bool) {
+	e.mu.Lock()
+	e.hopHeadSSH, e.hopMarked, e.hopsDone, e.jumped = ssh, false, false, false
+	e.mu.Unlock()
+}
+
+// setHopMark notes that the first jump host's shell is reached: what comes
+// after it is the jumps (hopClean).
+func (e *expecter) setHopMark() {
+	e.mu.Lock()
+	e.hopMark, e.hopMarked = e.dropped+e.transcript.Len(), true
+	e.mu.Unlock()
+}
+
+// setHopsDone notes that every jump host let this session in: what fails
+// from here on is the device, not a jump host that was full.
+func (e *expecter) setHopsDone() {
+	e.mu.Lock()
+	e.hopsDone = true
+	e.mu.Unlock()
+}
+
+// askedSinceJump reports that, since the last jump command was typed, a
+// login, password or passphrase prompt (or a refusal of one) has shown: the
+// jump reached a host — the next jump host or the device — whatever became
+// of the login there.
+func (e *expecter) askedSinceJump() bool {
+	e.mu.Lock()
+	jumped, at := e.jumped, e.jumpAt
+	e.mu.Unlock()
+	return jumped && reCredAsked.MatchString(e.Since(at))
+}
+
+// pastHops reports that the jump to the device itself was begun.
+func (e *expecter) pastHops() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.hopsDone
+}
+
+// reCredAsked is a credential asked for or turned down, anywhere in the
+// output of the jumps.
+var reCredAsked = regexp.MustCompile(`(?i)login:|username:|password|passphrase|permission denied|authentication fail|access denied|login incorrect|login invalid`)
+
+// hopClean reports that no credential was asked for — so none sent, none
+// refused — on the way through the jump hosts so far: before the first
+// hop's shell that is so when the transport logged in (SSH); after it,
+// when no login, password or passphrase prompt has shown since.
+func (e *expecter) hopClean() bool {
+	e.mu.Lock()
+	marked, mark, ssh := e.hopMarked, e.hopMark, e.hopHeadSSH
+	e.mu.Unlock()
+	if !marked {
+		return ssh
+	}
+	return !reCredAsked.MatchString(e.Since(mark))
 }
 
 // pos is how much output has arrived so far (an absolute offset, as

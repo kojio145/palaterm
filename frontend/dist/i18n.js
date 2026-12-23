@@ -58,6 +58,10 @@ function terrEN(s) {
   return out;
 }
 
+// routeEN — a 予備の経路's name in a backend message: its own name as it
+// is, its number in English.
+function routeEN(s) { return s.replace(/^予備の経路(\d+)$/, "backup route $1"); }
+
 function terrPatterns(s) {
   for (const [re, rep] of I18N_EN_PATTERNS) {
     if (re.test(s)) s = s.replace(re, rep);
@@ -95,6 +99,14 @@ const I18N_EN_PATTERNS = [
   [/^コマンドセット「(.+?)」が見つかりません$/, 'Command set "$1" not found'],
   [/^コマンドセット「(.+?)」が見つからないためログインのみ$/, 'Command set "$1" not found: login only'],
   [/^同じ COM ポート（(.+?)）の機器が終わるのを待っています$/, "Waiting for the device on the same COM port ($1) to finish"],
+  [/^踏み台（(.+?)）に同時に入れなかったため、ほかの機器が終わるのを待ってやり直します$/, "The jump host ($1) did not take this many logins at once: trying again after another device finishes"],
+  [/^同じ踏み台（(.+?)）の空きを待っています$/, "Waiting for a free place on the same jump host ($1)"],
+  // 予備の経路 (v1.10.15)
+  [/^通常の経路で接続できなかったため、(.+?) で接続しました（通常の経路: ([\s\S]*)）$/, (m, a, b) => `The usual route could not be reached: connected by ${routeEN(a)} (usual route: ${terrEN(b)})`],
+  [/^通常の経路で接続できなかったため、(.+?) で接続します$/, (m, a) => `The usual route could not be reached: connecting by ${routeEN(a)}`],
+  [/^([\s\S]*?)（((?:[^（）]|（[^（）]*）)+?) でも接続できませんでした。通常の経路: ([\s\S]*?)）(（機器の最後の表示: [\s\S]*）)?$/, (m, a, b, c, d) => `${terrEN(a)} (${routeEN(b)} failed too. Usual route: ${terrEN(c)})${d ? terrEN(d) : ""}`],
+  [/^予備の経路(\d+)$/, "backup route $1"],
+  [/^予備の経路(\d+): /, "Backup route $1: "],
   [/^ページャ解除を飛ばしました: (.*)$/, "pager disable skipped: $1"],
   [/^機器が新しい暗号方式に対応していない可能性があります。機器の編集画面で「レガシー暗号を許可」を有効にしてください（ssh dial (.*)）$/, 'The device may not support the newer cipher suites. Turn on "Allow legacy ciphers" in the device editor [ssh dial $1]'],
   [/^ユーザー名またはパスワードが違います（ssh dial (.*)）$/, "Wrong username or password [ssh dial $1]"],
@@ -825,6 +837,27 @@ const I18N_EN = {
   "機器を削除": "Delete device",
   "機器「<b>{n}</b>」を削除しますか？": 'Delete device "<b>{n}</b>"?',
   "踏{n}": "via {n}",
+  "予備{n}": "alt {n}",
+  "予備の経路が {n} 件あります。通常の経路で接続できないときに自動で試します。「接続」の右クリックで、最初から予備の経路で開けます": "{n} backup route(s). Tried automatically when the usual route cannot be reached. Right-click Connect to open by a backup route from the start",
+  "予備の経路（任意）": "Backup routes (optional)",
+  "同じ機器への別の入り方です（例: WAN 回線の障害時に、バックアップルーターを踏み台にして LAN 側のアドレスから入る）。通常の経路で接続できないとき、上から順に自動で試します。「接続」の右クリックで、最初から予備の経路で開くこともできます。予約実行では使いません": "Other ways into the same device (for example, while its WAN line is down: through the backup router as a jump host, to its LAN-side address). Tried automatically, top to bottom, when the usual route cannot be reached. Right-click Connect to open by a backup route from the start. Schedules do not use them",
+  "＋ 予備の経路を追加": "+ Add a backup route",
+  "予備の経路 {n}": "Backup route {n}",
+  "予備の経路{n}": "backup route {n}",
+  "経路の名前（任意）": "Route name (optional)",
+  "例: LAN 側": "e.g. LAN side",
+  "通常の経路と同じ": "Same as the usual route",
+  "この経路でも自分の踏み台を先に通る": "Go through my own jump host first on this route too",
+  "この踏み台から次へ進むときに打つコマンド。空欄なら標準（ssh / telnet）。ルーターの踏み台などコマンドの形が違うときに指定します。例: telnet {host} {port}": "The command typed on this jump host to go on to the next. Empty: the standard one (ssh / telnet). Set it when the jump host is a router or takes another form. Example: telnet {host} {port}",
+  "自動ログインなしで開く": "Open without automatic login",
+  "予備の経路で接続: {r}": "Connect by backup route: {r}",
+  "（{r}）": "({r})",
+  "予備の経路: {r}": "backup route: {r}",
+  "予備の経路が見つかりません": "Backup route not found",
+  "機器「{n}」の予備の経路 {r} の踏み台（{h}）のホストキーの記録を消します。次の接続で新しい鍵を記録します。踏み台を交換した／OS を再インストールした場合だけ続けてください。心当たりがなければ、なりすましの可能性があるため続けずネットワーク管理者に確認してください。": "This forgets the recorded host key of the jump host ({h}) on backup route {r} of device \"{n}\". The next connection records the new key. Go on only if the jump host was replaced or its OS reinstalled. If you know of no such change, it may be an impersonation: do not go on, and ask your network administrator.",
+  "[通常の経路で接続できなかったため、{r} で接続します]": "[The usual route could not be reached: connecting by {r}]",
+  "シリアル接続の機器には予備の経路を登録できません": "A serial device cannot have backup routes",
+  "接続方式が不正です": "Invalid connection method",
 
   // ---- CSV dialogs ----
   "書き出す対象": "Scope",
@@ -1156,6 +1189,16 @@ const I18N_EN = {
   "SSHのホストキーは初回接続時に記録され、次回以降は一致を検証します（なりすまし防止）。機器を交換・OS再インストールしてホストキーが変わった場合のみ、記録を削除して再接続してください":
     "SSH host keys are pinned on first connection and verified on every later one (anti-spoofing). Clear the record and reconnect only when the key legitimately changed (replaced device / OS reinstall).",
   "IPアドレスは必須です": "IP address is required",
+  "未入力": "Not set",
+  "登録済みの IPアドレスは空にできません（消すときは機器の編集画面で消してください）": "The IP address a device already has cannot be emptied here (clear it in the device editor)",
+  "IPアドレスを空にするときは、機器の編集画面で消してください": "To empty the IP address, clear it in the device editor",
+  "ファイルの IPアドレスが空です。登録済みの IPアドレスは空にできません（今の値を残すか、ファイルに IPアドレスを入れてください）": "The file's IP address is empty. The address the device already has cannot be emptied (keep the current value, or put an IP address in the file)",
+  "ログの中で打ったコマンドの場所へ移動します": "Goes to where a command was typed in the log",
+  "IP アドレスだけで既存の機器に当たった行を、すべて「新しい機器として追加」にします（行ごとに選び直せます）": "Sets every row matched to an existing device by its IP address alone to \"Add as a new device\" (each row can still be changed)",
+  "IP だけ一致の {n} 行を新規にする": "Set the {n} IP-only matches to new",
+  "IPアドレスが未入力です。入力するまで接続できません": "No IP address yet. The device cannot be connected to until one is entered",
+  "IPアドレスが未入力です。機器の編集で入力してください": "No IP address yet. Enter one in the device editor",
+  "IPアドレスが空です。取り込めますが、入力するまで接続できません": "The IP address is empty. The row is imported, but the device cannot be connected to until one is entered",
   "「{n}」は既に登録されています。別のホスト名にしてください": '"{n}" is already registered. Choose another device name.',
 
   // ---- command sets tab ----
@@ -2052,6 +2095,7 @@ const I18N_EN = {
   "踏み台の選択を「機器の設定どおり」に戻しました（グループごとに選び直してください）": "The jump host choice is back to \"As configured on the device\" (choose it again for each group)",
   "踏み台のホストキーを忘れる": "Forget jump host's host key",
   "自分の踏み台のホストキーが前回接続時と変わっています。記録した鍵を忘れると、次の接続で新しい鍵を記録します。": "My jump host's host key differs from the last connection. If the recorded key is forgotten, the next connection records the new key.",
+  "機器「<b>{n}</b>」の予備の経路「{r}」の踏み台 {k} 段目のホストキーが前回接続時と変わっています。記録した鍵を忘れると、次の接続で新しい鍵を記録します。": "The host key of jump host #{k} on backup route \"{r}\" of device \"<b>{n}</b>\" differs from the last connection. If the recorded key is forgotten, the next connection records the new key.",
   "機器「<b>{n}</b>」の踏み台 {k} 段目のホストキーが前回接続時と変わっています。記録した鍵を忘れると、次の接続で新しい鍵を記録します。": "The host key of jump host #{k} of device \"<b>{n}</b>\" differs from the last connection. If the recorded key is forgotten, the next connection records the new key.",
   "<b>踏み台を交換した／OSを再インストールした</b>場合だけ続けてください。心当たりがなければ、なりすましの可能性があるため続けずネットワーク管理者に確認してください。": "Continue only if <b>the jump host was replaced or its OS reinstalled</b>. If you do not know of such a change, do not continue: it may be an impersonation — ask your network administrator.",
   "この機器はグループ「{g}」の既定の認証情報でログインします。": "This device logs in with the default credentials of group \"{g}\".",
@@ -3167,6 +3211,7 @@ Object.assign(I18N_EN, {
   "ログには実際に送ったコマンドが残ります": "The log keeps the commands as sent",
   "▶ この内容で {n} 台に実行": "▶ Run on {n} device(s) as shown",
   "{d}（{h}）に送るコマンド": "Commands sent to {d} ({h})",
+  "{d} に送るコマンド": "Commands sent to {d}",
   "変数なしのセット": "a set without variables",
   "変数を確認できませんでした": "Could not check the variables",
   "変数を入れられる機器がありません": "No device can be given its variables",

@@ -333,7 +333,7 @@ func (a *App) SpawnTiled(ids []string, direct bool) (TiledReport, error) {
 		if bcastOn {
 			extra = append(extra, bcastEnv+"=1")
 		}
-		c, err := a.spawnTerminal(id, false, direct, extra)
+		c, err := a.spawnTerminal(id, false, direct, 0, extra)
 		if err != nil {
 			rep.Skipped = append(rep.Skipped, a.deviceName(id)+": "+err.Error())
 			continue

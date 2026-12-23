@@ -77,7 +77,11 @@ func DialBastionHead(b *model.Bastion, connectTimeout time.Duration, opts DialOp
 		opts.Legacy = effectiveBastionLegacy(b, opts)
 		return dialSSH(b.Host, b.EffectivePort(), b.Username, b.Password, b.AuthMethod, b.KeyFile, b.KeyPassphrase, connectTimeout, opts)
 	case model.BastionTelnet:
-		return dialTelnet(b.Host, b.EffectivePort(), connectTimeout)
+		s, err := dialTelnet(b.Host, b.EffectivePort(), connectTimeout)
+		if err != nil {
+			return nil, &noCredentialError{err} // the login comes later, in the stream
+		}
+		return s, nil
 	default:
 		return nil, fmt.Errorf("unknown bastion method %q", b.Method)
 	}

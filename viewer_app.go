@@ -54,6 +54,8 @@ type viewerDoc struct {
 	Live bool `json:"live,omitempty"`
 	// Line: the line to show and select first (a grep hit), 0 = the end.
 	Line int `json:"line,omitempty"`
+	// Commands: the commands typed in the log and their lines (コマンドへ移動).
+	Commands []history.LogCommand `json:"commands,omitempty"`
 }
 
 func NewViewer(path, title string) *Viewer {
@@ -350,6 +352,7 @@ func (v *Viewer) Load() viewerDoc {
 		return d
 	}
 	d.Text = text
+	d.Commands = history.LogCommands(text)
 	d.Live = v.live
 	d.Line = v.line
 	return d

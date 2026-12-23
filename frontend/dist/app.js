@@ -5,7 +5,7 @@
 const App = () => window.go.main.App;
 const rt = () => window.runtime;
 
-const APP_VERSION = "1.10.14";
+const APP_VERSION = "1.10.15";
 const APP_AUTHOR = "KJO";
 
 // ---- small helpers ----
@@ -917,11 +917,33 @@ function wireConnectButtons(root, direct) {
       toast((manual ? t("自動ログインなしの端末を開きました") : t("対話接続ウィンドウを開きました")) + (dir ? " " + t("（踏み台なし）") : ""), "ok");
     } catch (e) { toast(t("接続失敗") + ": " + terr(e), "err"); }
   };
+  // 予備の経路: the window is opened by that route from the start (the
+  // usual route is not tried first).
+  const openVia = async (id, n, label) => {
+    try {
+      await App().SpawnTerminalVia(id, false, n);
+      toast(t("対話接続ウィンドウを開きました") + " " + t("（{r}）", { r: label }), "ok");
+    } catch (e) { toast(t("接続失敗") + ": " + terr(e), "err"); }
+  };
   root.querySelectorAll("[data-term]").forEach(b => {
     b.onclick = e => open(b.dataset.term, !!e.shiftKey);
-    b.oncontextmenu = e => { e.preventDefault(); open(b.dataset.term, true); };
+    b.oncontextmenu = e => {
+      e.preventDefault();
+      // A device with 予備の経路 gets a menu; any other opens the terminal
+      // without the automatic login at once, as before.
+      const routes = ((devById(b.dataset.term) || {}).altRoutes || []);
+      if (!routes.length) { open(b.dataset.term, true); return; }
+      // Not on to the page's own menu (the document's listener closes any
+      // menu first, this one included).
+      e.stopPropagation();
+      showCtxMenu([[t("自動ログインなしで開く"), () => open(b.dataset.term, true)]].concat(
+        routes.map((r, i) => [t("予備の経路で接続: {r}", { r: altRouteLabel(r, i) }), () => openVia(b.dataset.term, i + 1, altRouteLabel(r, i))])), e);
+    };
   });
 }
+// altRouteLabel is a 予備の経路's name on the menus: its own, or its number
+// (as model.Device.RouteLabel names it in the results).
+function altRouteLabel(r, i) { return (r && r.name) || t("予備の経路{n}", { n: i + 1 }); }
 
 // GUI を開く: the device's web GUI in a PalaTerm window, logged in with the
 // device's credentials (App.OpenGUI), always straight to its address. The

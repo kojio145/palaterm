@@ -229,6 +229,18 @@ type Device struct {
 	// shared device list then carries as this one flag.
 	UseMyBastion bool `json:"useMyBastion,omitempty"`
 
+	// AltRoutes are other ways into the same device (予備の経路), chosen for
+	// one terminal or one run: another address of it and the jump hosts in
+	// front of that — a WAN router reached from its LAN side through the
+	// backup router while its own line is down. The device's name, logins,
+	// OS type and command set are the same on every route, so its logs stay
+	// one device's. Edited in the device's editor only.
+	AltRoutes []AltRoute `json:"altRoutes,omitempty"`
+
+	// Via is the name of the other route this copy of the device is
+	// reached by (set by ViaRoute, never saved): empty on the usual route.
+	Via string `json:"-"`
+
 	// TermColor tints the device's terminal window (端末の色): one of
 	// TermColors' keys, or empty for the window's usual colours. A
 	// production device in red stands out among windows side by side.
@@ -236,6 +248,103 @@ type Device struct {
 
 	// Whether this device is included in batch runs.
 	Enabled bool `json:"enabled"`
+}
+
+// AltRoute is one other way into a device (Device.AltRoutes).
+type AltRoute struct {
+	// Name is the route's label on the menus ("LAN 側", "バックアップ経由");
+	// empty shows as its number.
+	Name string `json:"name,omitempty"`
+	// Host is the address the device has on this route.
+	Host string `json:"host"`
+	// Conn is ssh or telnet on this route; empty means the device's own.
+	Conn ConnMethod `json:"conn,omitempty"`
+	// Port is the port on this route; 0 means the method's default (22 /
+	// 23) — not the device's own port, which belongs to its usual address.
+	Port int `json:"port,omitempty"`
+	// UseMyBastion puts the user's own jump hosts in front, on this route.
+	UseMyBastion bool `json:"useMyBastion,omitempty"`
+	// Bastions and BastionMode are this route's jump hosts, as the
+	// device's own are.
+	Bastions    []Bastion   `json:"bastions,omitempty"`
+	BastionMode BastionMode `json:"bastionMode,omitempty"`
+}
+
+// CloneAltRoutes copies routes and their jump hosts (a duplicated device
+// does not share its routes with the one it was copied from).
+func CloneAltRoutes(routes []AltRoute) []AltRoute {
+	if len(routes) == 0 {
+		return nil
+	}
+	out := append([]AltRoute(nil), routes...)
+	for i := range out {
+		out[i].Bastions = append([]Bastion(nil), out[i].Bastions...)
+	}
+	return out
+}
+
+// ViaRoute returns d as it is reached by its n-th other route (1-based):
+// the route's address, method, port and jump hosts in place of the
+// device's. Any other n (0, or a route the device does not have) returns d
+// as it is — the usual route.
+func (d Device) ViaRoute(n int) Device {
+	if n < 1 || n > len(d.AltRoutes) {
+		return d
+	}
+	r := d.AltRoutes[n-1]
+	d.Host = r.Host
+	if r.Conn != "" {
+		d.Conn = r.Conn
+	}
+	d.Port = r.Port
+	d.UseMyBastion = r.UseMyBastion
+	d.Bastions, d.Bastion, d.BastionMode = append([]Bastion(nil), r.Bastions...), nil, r.BastionMode
+	d.Via = d.RouteLabel(n)
+	d.AltRoutes = nil
+	return d
+}
+
+// RouteLabel is the n-th other route's name on the menus (1-based).
+func (d *Device) RouteLabel(n int) string {
+	if n >= 1 && n <= len(d.AltRoutes) && strings.TrimSpace(d.AltRoutes[n-1].Name) != "" {
+		return strings.TrimSpace(d.AltRoutes[n-1].Name)
+	}
+	return fmt.Sprintf("予備の経路%d", n)
+}
+
+// validateRoutes checks every other route as the device reached that way
+// (the same checks as the device's own address and jump hosts), and saves
+// each as it will be dialed.
+func (d *Device) validateRoutes() error {
+	if len(d.AltRoutes) > 0 {
+		// Its own copy: a device made from another (a copy, a row of the
+		// table) must not write into that one's routes.
+		d.AltRoutes = append([]AltRoute(nil), d.AltRoutes...)
+	}
+	for i := range d.AltRoutes {
+		r := &d.AltRoutes[i]
+		n := i + 1
+		r.Name, r.Host = strings.TrimSpace(r.Name), strings.TrimSpace(r.Host)
+		if err := CheckCommandText(r.Name); err != nil {
+			return fmt.Errorf("予備の経路%d: 名前に%w", n, err)
+		}
+		if d.Conn == ConnSerial {
+			return errors.New("シリアル接続の機器には予備の経路を登録できません")
+		}
+		if r.Host == "" {
+			return fmt.Errorf("予備の経路%d: IPアドレスは必須です", n)
+		}
+		if r.Conn != "" && r.Conn != ConnSSH && r.Conn != ConnTelnet {
+			return fmt.Errorf("予備の経路%d: 接続方式が不正です", n)
+		}
+		v := d.ViaRoute(n)
+		v.CLIOff, v.GUIOn = false, false
+		if err := v.validateOwn(); err != nil {
+			return fmt.Errorf("予備の経路%d: %w", n, err)
+		}
+		r.Bastions, r.BastionMode = v.Bastions, v.BastionMode
+	}
+	return nil
 }
 
 // TermColors are the device tints (Device.TermColor), with their Japanese
@@ -729,6 +838,7 @@ func (inv *Inventory) MigrateMyBastion() bool {
 // ずに接続: on site, plugged into the device's network).
 func (d Device) WithoutBastions() Device {
 	d.Bastions, d.Bastion, d.BastionMode, d.UseMyBastion = nil, nil, BastionViaShell, false
+	d.AltRoutes = nil // asked for by hand: no other route is tried after it
 	return d
 }
 
@@ -736,13 +846,24 @@ func (d Device) WithoutBastions() Device {
 // key and its passphrase) — 共有用 exports, where those are personal.
 func (d *Device) StripBastionCredentials() {
 	d.NormalizeBastions()
-	if len(d.Bastions) == 0 {
-		return
+	strip := func(hops []Bastion) []Bastion {
+		if len(hops) == 0 {
+			return hops
+		}
+		hops = append([]Bastion(nil), hops...)
+		for i := range hops {
+			b := &hops[i]
+			b.Username, b.Password, b.AuthMethod, b.KeyFile, b.KeyPassphrase = "", "", "", "", ""
+		}
+		return hops
 	}
-	d.Bastions = append([]Bastion(nil), d.Bastions...)
-	for i := range d.Bastions {
-		b := &d.Bastions[i]
-		b.Username, b.Password, b.AuthMethod, b.KeyFile, b.KeyPassphrase = "", "", "", "", ""
+	d.Bastions = strip(d.Bastions)
+	// The other routes' jump hosts too (予備の経路).
+	if len(d.AltRoutes) > 0 {
+		d.AltRoutes = append([]AltRoute(nil), d.AltRoutes...)
+		for i := range d.AltRoutes {
+			d.AltRoutes[i].Bastions = strip(d.AltRoutes[i].Bastions)
+		}
 	}
 }
 
@@ -1263,6 +1384,14 @@ const ReservedNameMsg = "「__」で始まる名前は使えません（内部�
 func ReservedName(name string) bool { return strings.HasPrefix(strings.TrimSpace(name), "__") }
 
 func (d *Device) Validate() error {
+	if err := d.validateOwn(); err != nil {
+		return err
+	}
+	return d.validateRoutes()
+}
+
+// validateOwn is Validate without the other routes.
+func (d *Device) validateOwn() error {
 	if strings.TrimSpace(d.Name) == "" {
 		return errors.New("名前は必須です")
 	}
@@ -1311,10 +1440,10 @@ func (d *Device) Validate() error {
 	}
 	switch d.Conn {
 	case ConnSSH, ConnTelnet:
-		if d.Host == "" {
-			return errors.New("IPアドレスは必須です")
-		}
-		if !validHostOrIP(d.Host) {
+		// An empty address is saved (v1.10.15): one not handed out yet is
+		// filled in later. Nothing connects to it until then (HostMissing,
+		// refused at the dial).
+		if d.Host != "" && !validHostOrIP(d.Host) {
 			return fmt.Errorf("IPアドレスの形式が不正です: %q", d.Host)
 		}
 		if d.Port == BadNumber {
@@ -1431,6 +1560,16 @@ func (inv *Inventory) ValidateIn(d *Device) error {
 	if err := d.Validate(); err != nil {
 		return err
 	}
+	for n := 1; n <= len(d.AltRoutes); n++ {
+		v := d.ViaRoute(n)
+		if err := inv.validateTunnelIn(&v); err != nil {
+			return fmt.Errorf("予備の経路%d: %w", n, err)
+		}
+	}
+	return inv.validateTunnelIn(d)
+}
+
+func (inv *Inventory) validateTunnelIn(d *Device) error {
 	if d.UseMyBastion && !d.CLIOff && d.BastionMode == BastionViaTunnel && inv != nil {
 		for i, b := range inv.MyBastions {
 			if b.Host != "" && b.Method != BastionSSH {
@@ -1439,6 +1578,21 @@ func (inv *Inventory) ValidateIn(d *Device) error {
 		}
 	}
 	return nil
+}
+
+// HostMissingMsg is why a device without an address is not connected to
+// (the UI translates it).
+const HostMissingMsg = "IPアドレスが未入力です。機器の編集で入力してください"
+
+// HostBlankedMsg refuses a table or file that would empty the address a
+// device has: until v1.10.15 no device could be without one, so an emptied
+// cell was an error — it still is. The device's editor clears it on purpose.
+const HostBlankedMsg = "登録済みの IPアドレスは空にできません（消すときは機器の編集画面で消してください）"
+
+// HostMissing reports a device reached over the network (its CLI by SSH or
+// Telnet) that has no address yet: saved, but nothing can connect to it.
+func (d *Device) HostMissing() bool {
+	return !d.CLIOff && d.Conn != ConnSerial && strings.TrimSpace(d.Host) == ""
 }
 
 // GUICertKey names the device's GUI certificate pin (Inventory.KnownGUICerts).

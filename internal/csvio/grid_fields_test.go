@@ -16,6 +16,11 @@ func TestGridRowCarriesEveryDeviceField(t *testing.T) {
 	notInRow := map[string]bool{
 		"ID":      true, // the row's own key, kept beside the cells
 		"Bastion": true, // legacy single jump host, folded into Bastions on load
+		// 予備の経路: edited in the device's editor only; the table's save
+		// (App.SaveGrid), the list import and a file without them give the
+		// device back the ones it has.
+		"AltRoutes": true,
+		"Via":       true, // set on a copy resolved for a connection, never saved
 	}
 	hop := model.Bastion{Host: "192.0.2.10", Method: model.BastionSSH, Port: 2222, Username: "j", Password: "jp",
 		AuthMethod: model.AuthPublicKey, KeyFile: `C:\k\hop`, KeyPassphrase: "hp", LegacyAlgos: true, JumpCommand: "ssh -l {user} {host}"}
@@ -25,6 +30,7 @@ func TestGridRowCarriesEveryDeviceField(t *testing.T) {
 		AuthMethod: model.AuthPublicKey, KeyFile: `C:\k\id`, KeyPassphrase: "pp", Username: "ops", Password: "pw", EnablePassword: "en",
 		LegacyAlgos: true, Encoding: model.EncodingSJIS, Bastions: []model.Bastion{hop}, BastionMode: model.BastionViaTunnel,
 		Bastion: &model.Bastion{Host: "192.0.2.99"}, UseGroupCreds: true, Enabled: true, GUIPort: 10443, UseMyBastion: true, CLIOff: true, GUIOn: true, GUIScheme: "http", TermColor: "red",
+		AltRoutes: []model.AltRoute{{Host: "192.0.2.129"}}, Via: "x",
 	}
 	// Mine only exists on copies resolved for a connection, never in a row.
 	resolvedOnly := map[string]bool{"Mine": true}

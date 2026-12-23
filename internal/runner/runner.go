@@ -78,6 +78,10 @@ type DeviceResult struct {
 	// Warnings name the commands the device refused ("show foo → % Invalid
 	// input detected at '^' marker."); the run itself still succeeded.
 	Warnings []string `json:"warnings,omitempty"`
+	// Route names the other route (予備の経路) the device was reached by,
+	// chosen for the run or gone on to because the usual one was down;
+	// empty for the usual route.
+	Route string `json:"route,omitempty"`
 }
 
 // CanceledMsg / CanceledNotRunMsg are the messages a stopped run leaves on
@@ -238,6 +242,17 @@ type Options struct {
 	// connected to (a 予約, a device the linked list lacks): the set's
 	// {{name}} lines would reach the device as they are.
 	DeviceSets map[string]*model.CommandSet
+	// NoAltRoutes keeps every device on its usual route: its other routes
+	// (予備の経路) are not tried when that one is down — a 予約, which runs
+	// with no one watching which way it went in.
+	NoAltRoutes bool
+
+	// gate is the device's jump host shared with other devices of the
+	// batch (hopgate.go), nil for none: set per device by RunBatchOpts.
+	gate *hopGate
+	// alts are the device's other routes, tried in order when its usual
+	// one is down (altroute.go): set per device by RunBatchOpts.
+	alts []altDevice
 }
 
 // FillMissingMsg is the result of a device left out because its command
@@ -305,7 +320,7 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 	// device with no record of what it said.
 	if !opts.DryRun {
 		var lerr error
-		if live, lerr = r.startLog(dev, s, runDir, now, opts.logStage()); lerr != nil {
+		if live, lerr = r.startLog(dev, s, runDir, now, opts.logStage(), opts.alts); lerr != nil {
 			res.Error = fmt.Sprintf("%s（%v）", logUnwritableMsg, lerr)
 			res.Elapsed = time.Since(start)
 			if final != nil {
@@ -320,7 +335,58 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 		emit = live.tag(emit)
 	}
 
-	exp, prof, pagerWarn, err := r.connect(ctx, dev, s, emit, tee)
+	// A jump host other devices of the batch go through too: the device
+	// waits there once that jump host has turned one away (connectVia).
+	gate := opts.gate
+	exp, prof, pagerWarn, err, held := r.connectVia(ctx, dev, s, emit, tee, gate)
+	defer func() {
+		if held {
+			gate.leave()
+		}
+	}()
+	// The usual route is down and the device has others: they are tried in
+	// their order, and the row and the log say which one it went in by.
+	res.Route = dev.Via
+	if first := err; err != nil {
+		tried := false
+		for i := range opts.alts {
+			if !routeDown(ctx, dev, exp, err) {
+				break
+			}
+			// The usual route's jump host is left: its place is another's
+			// (the session there closed first, so the place really is free).
+			if exp != nil {
+				exp.Close()
+				exp = nil
+			}
+			a := &opts.alts[i]
+			if held {
+				gate.leave()
+				held = false
+				// On to the same jump host: it gets the moment a retry
+				// gets to let the closed session go (hopSettle).
+				if a.gate == gate && !sleepCtx(ctx, hopSettle) {
+					break // 中止: nothing more is dialed
+				}
+			}
+			tried = true
+			r.emit(emit, dev.Name, PhaseConnecting, altRouteMsg(a.label))
+			if tee != nil {
+				tee([]byte("\r\n" + altRouteMark(a.label) + "\r\n"))
+			}
+			// The other route's jump host has its gate too (a backup router
+			// many devices fall back to at once).
+			dev, res.Route, gate = &a.dev, a.label, a.gate
+			exp, prof, pagerWarn, err, held = r.connectVia(ctx, dev, s, emit, tee, gate)
+		}
+		switch {
+		case !tried:
+		case err == nil:
+			res.Warnings = append(res.Warnings, AltRouteWarn(res.Route, first))
+		default:
+			err = AltRouteFailed(err, res.Route, first)
+		}
+	}
 	if exp != nil {
 		defer exp.Close()
 	}
@@ -761,6 +827,67 @@ func (r *Runner) ConnectTee(ctx context.Context, dev *model.Device, s model.Sett
 	return exp, prof, err
 }
 
+// connectVia is connect through gate, the jump host's gate when other
+// devices of the batch go through the same one (nil: none; hopgate.go). The
+// device waits there once that jump host has turned one away; turned away
+// itself while others were on it, it tries once more after one of them has
+// finished — nothing has reached the device, and a refused login is never
+// tried twice (turnedAwayByHop). held: the place at the gate is still
+// taken, and the caller gives it back (gate.leave) when the device is done.
+func (r *Runner) connectVia(ctx context.Context, dev *model.Device, s model.Settings, emit EmitFunc, tee func([]byte), gate *hopGate) (exp *expecter, prof profile.Profile, pagerWarn string, err error, held bool) {
+	prof = r.profiles.Get(dev.OSType)
+	if gate == nil {
+		exp, prof, pagerWarn, err = r.connect(ctx, dev, s, emit, tee)
+		return exp, prof, pagerWarn, err, false
+	}
+	// A panic in here (runDevice recovers it) gives the place back: the
+	// caller has not taken it over yet.
+	defer func() {
+		if p := recover(); p != nil {
+			if held {
+				gate.leave()
+			}
+			panic(p)
+		}
+	}()
+	if held = gate.enter(ctx, func() { r.emit(emit, dev.Name, PhaseQueued, hopWaitMsg(gate.host)) }); !held {
+		// 中止 while it waited for the jump host: nothing is dialed (the
+		// dial would go out all the same, see dialCtx).
+		if err = context.Cause(ctx); err == nil {
+			err = context.Canceled
+		}
+		return nil, prof, "", err, false
+	}
+	exp, prof, pagerWarn, err = r.connect(ctx, dev, s, emit, tee)
+	if !turnedAwayByHop(ctx, dev, exp, err) || !gate.turnedAway() {
+		return exp, prof, pagerWarn, err, true
+	}
+	held = false
+	if exp != nil {
+		exp.Close()
+	}
+	r.emit(emit, dev.Name, PhaseQueued, hopBusyMsg(gate.host))
+	if held = gate.reenter(ctx); !held {
+		// 中止 while it waited: the first try's (closed) session is what
+		// the result shows.
+		gate.giveBack()
+		return exp, prof, pagerWarn, err, false
+	}
+	if tee != nil {
+		tee([]byte("\r\n" + hopRetryMark + "\r\n"))
+	}
+	exp, prof, pagerWarn, err = r.connect(ctx, dev, s, emit, tee)
+	switch {
+	case turnedAwayByHop(ctx, dev, exp, err):
+		gate.failedAgain()
+	case ctx.Err() == nil && (err == nil || (exp != nil && !AtJumpLogin(err))):
+		gate.confirmed() // past the dial: the jump host let it in
+	default:
+		gate.giveBack() // stopped, or the dial failed otherwise: nothing learned
+	}
+	return exp, prof, pagerWarn, err, true
+}
+
 // connect is Connect with tee getting a copy of every byte read (see
 // newExpecterTee): a batch device's live log. warn names a pager-disable
 // command the device refused ("" when none): the run goes on (--More-- is
@@ -926,6 +1053,11 @@ var reAtPassword = regexp.MustCompile(`(?i)password:\s*\z`)
 // SSH/Telnet connection, or — behind a jump-host chain — the connection to
 // the first hop. Nothing is read or sent; the caller owns the session.
 func (r *Runner) dialTransport(ctx context.Context, dev *model.Device, bastions []model.Bastion, connTimeout time.Duration, emit EmitFunc) (session.Session, error) {
+	// No address yet (saved empty, to be filled in later): nothing is
+	// dialed — an empty host would be this PC itself, or the hop's.
+	if dev.Conn != model.ConnSerial && strings.TrimSpace(dev.Host) == "" {
+		return nil, errors.New(model.HostMissingMsg)
+	}
 	if err := missingHopLogin(dev, bastions); err != nil {
 		return nil, err
 	}
@@ -1847,9 +1979,15 @@ func SecretsOf(dev *model.Device) []string {
 // leaked prompt echo must not end up in a plaintext log file. Very short
 // passwords are left alone: masking e.g. every "a" would destroy the log.
 func RedactSecrets(text string, dev *model.Device) string {
+	return RedactAll(text, SecretsOf(dev))
+}
+
+// RedactAll is RedactSecrets with the secrets given (a device and its
+// other routes: SecretsOf of each).
+func RedactAll(text string, secrets []string) string {
 	// Longest first: a short secret that is part of a longer one must not
 	// be replaced first and leave the longer one's tail in the text.
-	secs := SecretsOf(dev)
+	secs := append([]string(nil), secrets...)
 	sort.SliceStable(secs, func(i, j int) bool { return len(secs[i]) > len(secs[j]) })
 	for _, sec := range secs {
 		if len(sec) >= 4 {
@@ -1880,7 +2018,11 @@ func (l *liveLog) tag(emit EmitFunc) EmitFunc {
 // startLog claims the device's log file and starts its stream. An error
 // (the file cannot be created) stops the device before it is connected to.
 // Masking follows the setting, as saveLog's RedactSecrets does.
-func (r *Runner) startLog(dev *model.Device, s model.Settings, runDir string, now time.Time, stage model.Stage) (*liveLog, error) {
+//
+// alts are the device's other routes (予備の経路): their jump hosts'
+// passwords are masked from the start too, since the log goes on in the
+// same file when the device is reached by one of them.
+func (r *Runner) startLog(dev *model.Device, s model.Settings, runDir string, now time.Time, stage model.Stage, alts []altDevice) (*liveLog, error) {
 	path, err := logstore.Claim(runDir, s.LogNameTemplate, logFields(dev, s, stage), now)
 	if err != nil {
 		return nil, err
@@ -1888,6 +2030,9 @@ func (r *Runner) startLog(dev *model.Device, s model.Settings, runDir string, no
 	var secrets []string
 	if s.MaskLogSecrets {
 		secrets = SecretsOf(dev)
+		for i := range alts {
+			secrets = append(secrets, SecretsOf(&alts[i].dev)...)
+		}
 	}
 	l := &liveLog{path: path, stream: logstore.NewStream(path, secrets)}
 	r.live.Store(path, l.stream)
@@ -2068,6 +2213,25 @@ func (r *Runner) RunBatchOpts(ctx context.Context, inv *model.Inventory, opts Op
 	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
 	ports := serialLocks(targets)
+	// The devices' other routes (予備の経路) count for the gates too: a
+	// backup router that several devices fall back to at once.
+	alts := map[*model.Device][]altDevice{}
+	gated := append([]*model.Device(nil), targets...)
+	if !opts.NoAltRoutes {
+		for _, d := range targets {
+			a := altDevices(inv, d)
+			alts[d] = a
+			for i := range a {
+				gated = append(gated, &a[i].dev)
+			}
+		}
+	}
+	gates := hopGates(gated)
+	for _, a := range alts {
+		for i := range a {
+			a[i].gate = gates[hopGateKey(&a[i].dev)]
+		}
+	}
 	r.devMu.Lock()
 	r.devStop = map[string]bool{}
 	r.devMu.Unlock()
@@ -2129,7 +2293,10 @@ func (r *Runner) RunBatchOpts(ctx context.Context, inv *model.Inventory, opts Op
 				r.emit(emit, d.Name, PhaseError, FillMissingMsg)
 				return
 			}
-			res := r.runDevice(dctx, d, set, inv.Settings, runDir, now, emit, opts)
+			dopts := opts
+			dopts.gate = gates[hopGateKey(d)]
+			dopts.alts = alts[d]
+			res := r.runDevice(dctx, d, set, inv.Settings, runDir, now, emit, dopts)
 			// A set the device names that no longer exists (renamed or
 			// deleted elsewhere): the login went through and nothing was
 			// sent — said, not passed as a run (review 2026-11-07 F-B-3).

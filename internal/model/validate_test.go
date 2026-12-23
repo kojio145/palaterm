@@ -18,7 +18,9 @@ func TestDeviceValidate(t *testing.T) {
 		{"valid hostname", func(d *Device) { d.Host = "core-sw1.lab.example.com" }, false},
 		{"valid ipv6", func(d *Device) { d.Host = "2001:db8::1" }, false},
 		{"empty name", func(d *Device) { d.Name = "" }, true},
-		{"empty host ssh", func(d *Device) { d.Host = "" }, true},
+		// Saved without an address since v1.10.15 (filled in later).
+		{"empty host ssh", func(d *Device) { d.Host = "" }, false},
+		{"empty host with a GUI", func(d *Device) { d.Host = ""; d.GUIOn = true }, true},
 		{"bad ipv4 too big", func(d *Device) { d.Host = "192.168.1111.1" }, true},
 		{"bad ipv4 octet", func(d *Device) { d.Host = "10.0.0.999" }, true},
 		{"bad ipv4 parts", func(d *Device) { d.Host = "1.2.3.4.5" }, true},
@@ -63,8 +65,12 @@ func TestValidateTrimsHosts(t *testing.T) {
 		t.Errorf("bastion Host = %q, want trimmed", d.Bastions[0].Host)
 	}
 	d = Device{Name: "sw1", Host: "   ", Conn: ConnSSH}
-	if err := d.Validate(); err == nil {
-		t.Error("a blank-only host accepted")
+	// Blanks alone are no address: saved as empty, and not connected to.
+	if err := d.Validate(); err != nil || d.Host != "" || !d.HostMissing() {
+		t.Errorf("a blank-only host: err=%v host=%q missing=%v, want saved empty and missing", err, d.Host, d.HostMissing())
+	}
+	if s := (&Device{Name: "c1", Conn: ConnSerial}); s.HostMissing() {
+		t.Error("a serial device without an address reads as missing one")
 	}
 }
 

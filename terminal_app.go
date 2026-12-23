@@ -45,6 +45,8 @@ type Term struct {
 	manual bool
 	// direct leaves the device's jump hosts out (踏み台を使わずに接続).
 	direct    bool
+	// route > 0 reaches the device by that other route of it (予備の経路).
+	route int
 	vaultPath string
 	profiles  *profile.Registry
 	runner    *runpkg.Runner
@@ -375,6 +377,8 @@ type termReady struct {
 	// the state reads 手動 as a manual window's, while the next Reconnect
 	// still logs in automatically.
 	Takeover bool `json:"takeover,omitempty"`
+	// Route names the other route (予備の経路) the window went in by.
+	Route string `json:"route,omitempty"`
 }
 
 // closedKind is termClosed.Kind for err (see termClosed).
@@ -519,8 +523,15 @@ func (t *Term) connect(pw string) {
 	t.mu.Unlock()
 	t.runner.HostKeys = &childHostKeys{mem: hk, emit: childLine}
 	var dev *model.Device
+	noRoute := false
 	if i := inv.DeviceIndex(t.deviceArg); i >= 0 {
 		d := inv.Devices[i]
+		// The route the window was opened by is gone (the device was edited
+		// since): not the usual route in its place, under the route's title.
+		noRoute = t.route > len(d.AltRoutes)
+		if t.route > 0 {
+			d = d.ViaRoute(t.route)
+		}
 		if t.direct {
 			d = d.WithoutBastions()
 		}
@@ -551,6 +562,10 @@ func (t *Term) connect(pw string) {
 	t.mu.Unlock()
 	if dev == nil {
 		runtime.EventsEmit(t.ctx, "term:closed", termClosed{Device: t.label, Error: "機器が見つかりません"})
+		return
+	}
+	if noRoute {
+		runtime.EventsEmit(t.ctx, "term:closed", termClosed{Device: t.label, Error: "予備の経路が見つかりません"})
 		return
 	}
 	// The device's 端末の色, shown from the start of the login — and its
@@ -619,11 +634,51 @@ func (t *Term) connect(pw string) {
 	// only: keys go nowhere until attach), so a login that stalls shows
 	// where it is waiting — a jump host's prompt, "Password:", a banner —
 	// without switching to manual first.
+	// The device by its other routes (予備の経路), tried below when the
+	// usual one is down; their jump hosts' passwords are masked from the
+	// start, like the usual route's.
+	var alts []model.Device
+	secrets := runpkg.SecretsOf(dev)
+	for n := 1; n <= len(dev.AltRoutes); n++ {
+		v := inv.ResolveCredentials(dev.ViaRoute(n))
+		alts = append(alts, v)
+		secrets = append(secrets, runpkg.SecretsOf(&v)...)
+	}
 	tee := func(b []byte) {
 		runtime.EventsEmit(t.ctx, "term:data", termMsg{Device: t.label,
-			Data: base64.StdEncoding.EncodeToString([]byte(runpkg.RedactSecrets(string(b), dev)))})
+			Data: base64.StdEncoding.EncodeToString([]byte(runpkg.RedactAll(string(b), secrets)))})
 	}
 	exp, prof, err := t.runner.ConnectTee(ctx, dev, inv.Settings, tee)
+	// The usual route is down and the device has others (予備の経路): they
+	// are tried in their order, as a batch does (runner/altroute.go). Not
+	// when the route was chosen for the window (ViaRoute / 踏み台を使わない
+	// leave none), and not once 手動に切り替え was pressed. The window says
+	// which route it went in by: a line here, and the header (term:ready).
+	first, via := err, ""
+	for i := range alts {
+		t.mu.Lock()
+		sw := t.switched
+		t.mu.Unlock()
+		if sw || !runpkg.RouteDown(ctx, dev, exp, err) {
+			break
+		}
+		if exp != nil {
+			exp.Close()
+			exp = nil
+		}
+		dev, via = &alts[i], alts[i].Via
+		// The page writes the line (in its language): term:route.
+		runtime.EventsEmit(t.ctx, "term:route", via)
+		exp, prof, err = t.runner.ConnectTee(ctx, dev, inv.Settings, tee)
+		t.mu.Lock()
+		t.dev = dev
+		t.mu.Unlock()
+	}
+	if via != "" && err != nil {
+		// Every route failed: the usual route's reason is said too, as a
+		// batch says it.
+		err = runpkg.AltRouteFailed(err, via, first)
+	}
 	stopProgress()
 	t.noteMismatch(err)
 	t.mu.Lock()
@@ -971,7 +1026,7 @@ func (t *Term) attach(exp *runpkg.Expecter, dev *model.Device, settings model.Se
 	if tr := exp.Transport(); tr != "" {
 		host = tr
 	}
-	runtime.EventsEmit(t.ctx, "term:ready", termReady{Device: t.label, Group: d.Group, Host: host, Conn: string(d.Conn), Manual: t.manual, Hops: len(d.ActiveBastions()), Takeover: takeover})
+	runtime.EventsEmit(t.ctx, "term:ready", termReady{Device: t.label, Group: d.Group, Host: host, Conn: string(d.Conn), Manual: t.manual, Hops: len(d.ActiveBastions()), Takeover: takeover, Route: d.Via})
 }
 
 // workRunDir is the folder a terminal session of group logs into: the

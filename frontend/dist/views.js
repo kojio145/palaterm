@@ -357,7 +357,7 @@ function renderDeviceList() {
       ${listViewDragCell(LV)}
       <td><input class="cell inl-name" data-id="${esc(d.id)}" data-name="${esc(d.name)}" value="${esc(d.name)}" style="font-weight:600${DEVICE_TINTS[d.termColor] ? `;box-shadow:inset 4px 0 0 ${DEVICE_TINTS[d.termColor].band}` : ""}" data-tip="${esc(scopeGroup || !d.group ? d.name : d.name + "  /  " + t("グループ「{g}」", { g: d.group }))}"></td>
       ${allView ? `<td><div class="clip" data-tip="${esc(d.group || t("（グループ未設定）"))}">${esc(d.group || t("（未設定）"))}</div></td>` : ""}
-      <td><input class="cell inl-host mono" data-id="${esc(d.id)}" value="${esc(d.host)}" data-tip="${esc(d.host)}"></td>
+      <td><input class="cell inl-host mono" data-id="${esc(d.id)}" value="${esc(d.host)}" ${!d.host && !d.cliOff && d.conn !== "serial" ? `placeholder="${esc(t("未入力"))}" data-tip="${esc(t("IPアドレスが未入力です。入力するまで接続できません"))}"` : `data-tip="${esc(d.host)}"`}></td>
       <td><input class="cell inl-site" data-id="${esc(d.id)}" value="${esc(d.site || "")}" placeholder="${esc(t("拠点"))}" data-tip="${esc(d.site || "")}"></td>
       <td><input class="cell inl-role" data-id="${esc(d.id)}" value="${esc(d.role || "")}" placeholder="${esc(t("役割"))}" data-tip="${esc(d.role || "")}"></td>
       ${d.cliOff ? `<td colspan="3"><span class="badge" data-tip="${esc(t("CLI を使わない機器です（GUI だけ）。機器の編集で「CLI を使う」をオンにすると接続方式・OS・コマンドセットを設定できます"))}">${esc(t("GUI のみ"))}</span>
@@ -366,6 +366,7 @@ function renderDeviceList() {
       <td>
         <select class="cell inl-conn" data-id="${esc(d.id)}" data-tip="${esc(connLabel(d.conn) + (nb ? "  " + t("踏み台 {n} 段", { n: nb }) + (d.bastionMode === "tunnel" ? " " + t("（SSH トンネル）") : "") : ""))}">${connOptions(d.conn)}</select>
         ${nb ? `<span class="muted" style="font-size:11px">${esc(t("踏{n}", { n: nb }))}</span>` : ""}
+        ${(d.altRoutes || []).length ? `<span class="muted" style="font-size:11px" data-tip="${esc(t("予備の経路が {n} 件あります。通常の経路で接続できないときに自動で試します。「接続」の右クリックで、最初から予備の経路で開けます", { n: d.altRoutes.length }))}">${esc(t("予備{n}", { n: d.altRoutes.length }))}</span>` : ""}
         ${d.useGroupCreds ? `<span class="badge" data-tip="${esc(t("グループ既定の認証情報でログインします"))}">${esc(t("既定"))}</span>` : ""}
       </td>
       <td><select class="cell inl-os" data-id="${esc(d.id)}" data-tip="${esc(profileName(d.osType))}">${osOptions(d.osType)}</select></td>
@@ -582,7 +583,15 @@ function renderDeviceList() {
   });
   // The address is NFKC-folded: full-width digits and dots from an IME
   // left on were refused as "形式が不正" instead of being read as typed.
-  root.querySelectorAll(".inl-host").forEach(el => el.onchange = () => inlineSave(el.dataset.id, { host: nfkc(el.value).trim() }));
+  root.querySelectorAll(".inl-host").forEach(el => el.onchange = () => {
+    // An address is not emptied from the list (a slip of the Delete key
+    // was refused until v1.10.14, when no device could be without one):
+    // the device's editor is the place to clear it.
+    const v = nfkc(el.value).trim(), was = el.getAttribute("value") || "";
+    const dv = devById(el.dataset.id);
+    if (!v && was && dv && !dv.cliOff && dv.conn !== "serial") { toast(t("IPアドレスを空にするときは、機器の編集画面で消してください"), "warn"); el.value = was; return; }
+    inlineSave(el.dataset.id, { host: v });
+  });
   root.querySelectorAll(".inl-site").forEach(el => el.onchange = () => inlineSave(el.dataset.id, { site: el.value.trim() }));
   root.querySelectorAll(".inl-role").forEach(el => el.onchange = () => inlineSave(el.dataset.id, { role: el.value.trim() }));
   // Switching the method here must carry the port with it, the way the editor
@@ -1337,6 +1346,11 @@ function editDevice(dev, preGroup, template, nextOf) {
       </select></div>
     <div id="bastions-host"></div>
     <button class="btn sm" id="add-bastion" type="button" style="margin-top:6px">${esc(t("＋ 踏み台を追加"))}</button>
+    <div id="fw-routes">
+    <div class="section-label">${esc(t("予備の経路（任意）"))}${hintI(t("同じ機器への別の入り方です（例: WAN 回線の障害時に、バックアップルーターを踏み台にして LAN 側のアドレスから入る）。通常の経路で接続できないとき、上から順に自動で試します。「接続」の右クリックで、最初から予備の経路で開くこともできます。予約実行では使いません"))}</div>
+    <div id="routes-host"></div>
+    <button class="btn sm" id="add-route" type="button" style="margin-top:6px">${esc(t("＋ 予備の経路を追加"))}</button>
+    </div>
     </div>
 
     <div class="modal-actions">
@@ -1404,10 +1418,9 @@ function editDevice(dev, preGroup, template, nextOf) {
     node.querySelector("#fw-enable").style.display = cli ? "" : "none";
     node.querySelector("#fw-enc").style.display = cli ? "" : "none";
     if (!cli) ["#fw-authmethod", "#fw-keyfile", "#fw-keypass", "#fw-legacy"].forEach(s => { node.querySelector(s).style.display = "none"; });
-    // A serial device has no address: the IP field is required only for a
-    // network CLI or a GUI.
-    const c = node.querySelector("#f-conn").value;
-    node.querySelector("#f-host-req").style.display = gui || (cli && c !== "serial") ? "" : "none";
+    // The IP field is required only for a GUI: a CLI device is saved
+    // without one (filled in later; a serial device has none).
+    node.querySelector("#f-host-req").style.display = gui ? "" : "none";
   }
   // The GUI port follows the scheme while it is a scheme's default.
   node.querySelector("#f-guischeme").onchange = () => {
@@ -1464,6 +1477,8 @@ function editDevice(dev, preGroup, template, nextOf) {
   syncConn();
   syncCredMode();
 
+  // ---- 予備の経路 (altroutes.js) ----
+  const routesEd = altRoutesEditor(node.querySelector("#routes-host"), node.querySelector("#add-route"), d.altRoutes, dev);
   // ---- bastion chain (up to 5 hops) ----
   const bhost = node.querySelector("#bastions-host");
   const addBtn = node.querySelector("#add-bastion");
@@ -1632,6 +1647,11 @@ function editDevice(dev, preGroup, template, nextOf) {
   // The field a backend refusal is about, so it is marked red with the
   // reason under it (the toast stays); null when the message names none.
   const fieldOfError = msg => {
+    const rm = /^予備の経路(\d+): /.exec(msg);
+    if (rm) {
+      const card = node.querySelectorAll("#routes-host [data-route]")[parseInt(rm[1], 10) - 1];
+      return card ? card.querySelector(".ar-host") : null;
+    }
     if (/^IPアドレス/.test(msg)) return node.querySelector("#f-host");
     if (/^ポート番号/.test(msg)) return node.querySelector("#f-port");
     if (/^GUIポート/.test(msg)) return node.querySelector("#f-guiport");
@@ -1687,9 +1707,13 @@ function editDevice(dev, preGroup, template, nextOf) {
     const chain = collectBastions().filter(b => b.host && b.method);
     if (chain.length) out.bastions = chain.slice(0, 5);
     if (chain.length || out.useMyBastion) out.bastionMode = bmode.value;
+    const routes = routesEd.collect();
+    if (routes.length) out.altRoutes = routes;
     if (!out.name) { fieldError(node.querySelector("#f-name"), t("機器名は必須です")); return; }
     if (out.group.startsWith("__")) { node.querySelector("#f-group-change").click(); groupNameOK(node.querySelector("#f-group")); return; }
-    if ((out.guiOn || (!out.cliOff && conn !== "serial")) && !out.host) { fieldError(node.querySelector("#f-host"), t("IPアドレスは必須です")); return; }
+    // Only a GUI needs the address to be saved: a CLI device's may be
+    // filled in later (nothing connects to it until then).
+    if (out.guiOn && !out.host) { fieldError(node.querySelector("#f-host"), terr("GUI を使う機器には IPアドレスが必要です")); return; }
     // The 必須 on a hop's user was only a mark: an SSH hop without one fails
     // at the login, so it is checked here (a Telnet hop may ask for none).
     const noUser = chain.findIndex(b => b.method === "ssh" && !b.username.trim());
@@ -1697,6 +1721,16 @@ function editDevice(dev, preGroup, template, nextOf) {
       const row = bhost.querySelectorAll("[data-bastion-row]")[noUser];
       fieldError(row ? row.querySelector(".b-user") : null, t("{n}段目の踏み台（SSH）のユーザー名は必須です", { n: noUser + 1 }));
       return;
+    }
+    // The same for the hops of 予備の経路.
+    for (let ri = 0; ri < routes.length && !out.cliOff; ri++) {
+      const hi = (routes[ri].bastions || []).findIndex(b => b.method !== "telnet" && !(b.username || "").trim());
+      if (hi >= 0) {
+        const card = node.querySelectorAll("#routes-host [data-route]")[ri];
+        const row = card ? card.querySelectorAll("[data-route-hop]")[hi] : null;
+        fieldError(row ? row.querySelector(".ar-buser") : null, t("{n}段目の踏み台（SSH）のユーザー名は必須です", { n: hi + 1 }));
+        return;
+      }
     }
     // A name only has to be unique within its group (it names the log
     // files; a run is one group). The backend checks again on save.
@@ -1732,6 +1766,8 @@ function editDevice(dev, preGroup, template, nextOf) {
       // console cable moves from device to device).
       const tpl = JSON.parse(JSON.stringify(out));
       tpl.id = ""; tpl.name = ""; tpl.host = "";
+      // 予備の経路 are addresses of that one device, like its host.
+      delete tpl.altRoutes;
       editDevice(null, out.group, tpl, out.name);
       const inp = document.getElementById("f-name"); if (inp) inp.focus();
     }

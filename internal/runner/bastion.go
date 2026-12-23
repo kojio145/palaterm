@@ -51,6 +51,7 @@ const (
 // For each subsequent hop, and finally the device, it issues an ssh/telnet
 // command from the current shell and answers the intermediate login prompts.
 func (r *Runner) traverseBastions(ctx context.Context, exp *expecter, bastions []model.Bastion, dev *model.Device, timeout time.Duration) (*landing, error) {
+	exp.setHopHead(bastions[0].Method != model.BastionTelnet)
 	// Log into the first hop if it was reached by Telnet (SSH already authed).
 	if bastions[0].Method == model.BastionTelnet {
 		if err := loginHop(ctx, exp, bastions[0], timeout); err != nil {
@@ -65,6 +66,7 @@ func (r *Runner) traverseBastions(ctx context.Context, exp *expecter, bastions [
 		// (review 2026-11-01).
 		waitShell(ctx, exp, timeout)
 	}
+	exp.setHopMark()
 
 	// Hop from each bastion to the next. The jump command is typed on the
 	// PREVIOUS hop's shell, so that hop's JumpCommand template applies.
@@ -101,6 +103,7 @@ func (r *Runner) traverseBastions(ctx context.Context, exp *expecter, bastions [
 		// An SSH device on a password shows a login or password prompt
 		// before any shell: none seen, nothing was logged into (see check).
 		needLogin: method == model.BastionSSH && dev.AuthMethod != model.AuthPublicKey}
+	exp.setHopsDone()
 	keyed, err := jumpToKey(ctx, exp, last.JumpCommand, method, dev.Host, dev.Username, dev.Port, dev.AuthMethod, dev.KeyPassphrase, dev.LegacyAlgos, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("機器へのジャンプに失敗: %w", err)

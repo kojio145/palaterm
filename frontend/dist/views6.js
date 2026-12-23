@@ -1042,6 +1042,7 @@ function liRenderImport(root) {
   const counts = {};
   rows.forEach(r => { const k = liRowStatus(r); counts[k] = (counts[k] || 0) + 1; });
   const visible = rows.filter(r => !imp.filter[liRowStatus(r)]);
+  const ipOnly = rows.filter(r => r.matchBy === "ip" && !r.ruleSkip);
   const devs = plan ? plan.devices : [];
   const devByID = new Map(devs.map(d => [d.id, d]));
   // The device picker per row offers what matters for that row (the device
@@ -1112,7 +1113,8 @@ function liRenderImport(root) {
     ${pv && (pv.missing || []).length ? `<div class="li-warn">${esc(t("ファイルに無い列: {c}", { c: pv.missing.join(t("、")) }))}<br>${esc(t("その列から読む項目は、既存の機器では今の値をそのまま残します（空にはしません）。新しく追加する機器では既定値になり、既定値が無ければ空です。列名が変わっただけなら、変換ルールでその列を選び直してください"))}</div>` : ""}
     ${plan ? `<div class="panel li-planbox">
       <div class="li-h" style="padding:12px 14px 0"><b>${esc(t("プレビュー（{n} 行）", { n: rows.length }))}</b>
-        <div class="chips">${Object.keys(LI_STATUS).filter(k => counts[k]).map(k => `<button class="li-pill ${LI_STATUS[k][0]}" data-filt="${k}" aria-pressed="${imp.filter[k] ? "false" : "true"}">${esc(t(LI_STATUS[k][1]))} ${counts[k]}</button>`).join("")}</div></div>
+        <div class="chips">${Object.keys(LI_STATUS).filter(k => counts[k]).map(k => `<button class="li-pill ${LI_STATUS[k][0]}" data-filt="${k}" aria-pressed="${imp.filter[k] ? "false" : "true"}">${esc(t(LI_STATUS[k][1]))} ${counts[k]}</button>`).join("")}
+          ${ipOnly.length > 1 ? `<button class="btn sm" id="li-ipnew" data-tip="${esc(t("IP アドレスだけで既存の機器に当たった行を、すべて「新しい機器として追加」にします（行ごとに選び直せます）"))}">${esc(t("IP だけ一致の {n} 行を新規にする", { n: ipOnly.length }))}</button>` : ""}</div></div>
       <div class="scrollx li-prevbox"><table class="li-prev"><thead><tr><th style="width:64px">${esc(t("行"))}</th><th style="width:110px">${esc(t("判定"))}</th>
         <th style="width:180px">${esc(t("機器名"))}</th><th style="width:130px">${esc(t("IPアドレス"))}</th><th style="width:150px">${esc(t("拠点名"))}</th><th>${esc(t("内容・変更点"))}</th><th style="width:230px">${esc(t("どの機器に"))}</th></tr></thead><tbody>
         ${visible.length ? visible.map(row => {
@@ -1128,6 +1130,7 @@ function liRenderImport(root) {
               ${diff.map(c => cellLine(row, c)).join("")}
               ${liMatchNote(row) ? `<div class="li-note">${esc(liMatchNote(row))}</div>` : ""}
               ${row.note ? `<div class="li-note">${esc(row.exclusion ? liExclText(row) : terr(row.note))}</div>` : ""}
+              ${row.status !== "skip" && row.status !== "err" ? (row.warns || []).map(w => `<div class="li-note">⚠ ${esc(terr(w))}</div>`).join("") : ""}
               ${(row.errors || []).map(e => `<div class="li-rerr">${esc(terr(e))}</div>`).join("")}</td>
             <td>${excluded ? "" : `<select id="li-link-${row.id}" data-link="${row.id}" data-guard-skip>
               <option value="new" ${row.link === "new" ? "selected" : ""}>${esc(t("新しい機器として追加"))}</option>
@@ -1212,6 +1215,16 @@ function liWireImport(root) {
     d.link = v;
     again();
   });
+  // Every row matched by its address alone set to 新規 at once.
+  const ipNew = q("#li-ipnew");
+  if (ipNew) ipNew.onclick = () => {
+    for (const row of (imp.preview && imp.preview.plan.rows) || []) {
+      if (row.matchBy !== "ip" || row.ruleSkip) continue;
+      const d = imp.decisions[row.id] = imp.decisions[row.id] || { link: "", choices: {} };
+      d.link = "new";
+    }
+    again();
+  };
   root.querySelectorAll("[data-choice]").forEach(sel => sel.onchange = () => {
     const i = sel.dataset.choice.indexOf(":");
     const line = sel.dataset.choice.slice(0, i), key = sel.dataset.choice.slice(i + 1);

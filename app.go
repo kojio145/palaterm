@@ -267,6 +267,11 @@ func NewApp() *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	// Back from another program (Alt+Tab, the taskbar) the frame kept the
+	// keyboard: a cell selected in 表で編集 took no typing until it was
+	// clicked again. The terminal and paste windows have had this watch
+	// since v1.9.19 (see keepKeyboardOnWebview).
+	go keepKeyboardOnWebview(ctx)
 	// On screen at once (the old fit), then where it was last closed:
 	// placeMainWindow runs in the background and may not find the window
 	// on a slow start.
@@ -493,7 +498,14 @@ func (a *App) ClearHostKeys(id string) error {
 	dev := a.inv.Devices[idx]
 	resolved := a.inv.ResolveCredentials(dev)
 	direct := dev.WithoutBastions() // 踏み台を使わない: pinned under the bare address
-	for _, addr := range []string{dev.OwnHostKeyName(), resolved.OwnHostKeyName(), direct.OwnHostKeyName()} {
+	names := []string{dev.OwnHostKeyName(), resolved.OwnHostKeyName(), direct.OwnHostKeyName()}
+	// The same device by its other routes (予備の経路): its key there too.
+	for n := 1; n <= len(dev.AltRoutes); n++ {
+		v := dev.ViaRoute(n)
+		rv := a.inv.ResolveCredentials(v)
+		names = append(names, v.OwnHostKeyName(), rv.OwnHostKeyName())
+	}
+	for _, addr := range names {
 		delete(a.inv.KnownHostKeys, addr)
 		a.forgetTakenPinLocked(addr)
 	}
@@ -509,6 +521,21 @@ func (a *App) ClearHostKeys(id string) error {
 // confirmation, never from a connection's mismatch prompt (that one only
 // ever lets the device's own key go).
 func (a *App) ClearHopHostKeys(id string, hop int) error {
+	return a.clearHopHostKeys(id, 0, hop)
+}
+
+// ClearRouteHopHostKeys is ClearHopHostKeys for a jump host of one of the
+// device's other routes (予備の経路, route 1-based): hop counts in that
+// route's chain as connected, the own jump hosts first when the route goes
+// through them.
+func (a *App) ClearRouteHopHostKeys(id string, route, hop int) error {
+	if route < 1 {
+		return fmt.Errorf("予備の経路が見つかりません")
+	}
+	return a.clearHopHostKeys(id, route, hop)
+}
+
+func (a *App) clearHopHostKeys(id string, route, hop int) error {
 	a.mu.Lock()
 	if a.inv == nil {
 		a.mu.Unlock()
@@ -520,6 +547,11 @@ func (a *App) ClearHopHostKeys(id string, hop int) error {
 		return fmt.Errorf("機器が見つかりません")
 	}
 	dev := a.inv.Devices[idx]
+	if route > len(dev.AltRoutes) {
+		a.mu.Unlock()
+		return fmt.Errorf("予備の経路が見つかりません")
+	}
+	dev = dev.ViaRoute(route) // 0: the usual route
 	resolved := a.inv.ResolveCredentials(dev)
 	// Pinned under the chain as connected (own jump hosts in front) and,
 	// from before the device used the own jump hosts, without them.
@@ -2061,6 +2093,7 @@ func (a *App) CopyDevice(id string) (string, error) {
 	dup.ID = model.NewDeviceID()
 	dup.Name = newName
 	dup.Bastions = append([]model.Bastion(nil), dup.Bastions...)
+	dup.AltRoutes = model.CloneAltRoutes(dup.AltRoutes)
 	snap := a.snapshotLocked()
 	a.inv.Devices = append(a.inv.Devices, dup)
 	a.mu.Unlock()
@@ -2204,6 +2237,7 @@ func (a *App) CopyDeviceGroup(name, newName, suffix string) (int, error) {
 		c.Name = d.Name + suffix
 		c.Group = newName
 		c.Bastions = append([]model.Bastion(nil), d.Bastions...)
+		c.AltRoutes = model.CloneAltRoutes(d.AltRoutes)
 		copies = append(copies, c)
 	}
 	g := *src
@@ -3097,7 +3131,7 @@ func (a *App) execBatch(ctx context.Context, cancel context.CancelFunc, snap *mo
 	// Checked when the run was started (run); a device whose values cannot
 	// be filled in here is left out by the runner (FillMissingMsg).
 	devSets, _ := fillSets(snap, req)
-	results, runDir := a.runner.RunBatchOpts(ctx, snap, runpkg.Options{Stage: model.Stage(req.Stage), DryRun: req.DryRun, Group: req.Group, Dir: dir, LogStage: logStage, DeviceSets: devSets}, counted)
+	results, runDir := a.runner.RunBatchOpts(ctx, snap, runpkg.Options{Stage: model.Stage(req.Stage), DryRun: req.DryRun, Group: req.Group, Dir: dir, LogStage: logStage, DeviceSets: devSets, NoAltRoutes: sched != ""}, counted)
 	// Back to the vault before the next batch may start (runActive below):
 	// restored later, it could undo the next batch's own copy.
 	a.runner.HostKeys = a.hostKeys()
@@ -4298,21 +4332,41 @@ type termClosed struct {
 //
 // direct opens it without the device's jump hosts (踏み台を使わずに接続).
 func (a *App) SpawnTerminal(id string, manual, direct bool) error {
-	_, err := a.spawnTerminal(id, manual, direct, nil)
+	_, err := a.spawnTerminal(id, manual, direct, 0, nil)
+	return err
+}
+
+// SpawnTerminalVia is SpawnTerminal by one of the device's other routes
+// (予備の経路, 1-based): its address and jump hosts for this window only.
+func (a *App) SpawnTerminalVia(id string, manual bool, route int) error {
+	if route < 1 {
+		return fmt.Errorf("予備の経路が見つかりません")
+	}
+	_, err := a.spawnTerminal(id, manual, false, route, nil)
 	return err
 }
 
 // spawnTerminal is SpawnTerminal with extra environment for the child
 // (並べて接続: its grid cell and 同時入力 on, see broadcast.go).
-func (a *App) spawnTerminal(id string, manual, direct bool, extra []string) (*termChild, error) {
+//
+// route > 0 opens it by that other route of the device (ViaRoute); the
+// caller has made sure the device has it, or means "the usual way if not".
+func (a *App) spawnTerminal(id string, manual, direct bool, route int, extra []string) (*termChild, error) {
 	a.mu.Lock()
 	locked := a.inv == nil
 	pw := a.password
-	label, cliOff := "", false
+	label, cliOff, noHost, noRoute := "", false, false, false
 	if !locked {
 		if i := a.inv.DeviceIndex(id); i >= 0 {
-			label = a.inv.Devices[i].Name
-			cliOff = a.inv.Devices[i].CLIOff
+			d := a.inv.Devices[i]
+			label = d.Name
+			cliOff = d.CLIOff
+			noRoute = route > len(d.AltRoutes)
+			// No address of its own but other routes: the window goes on
+			// to them, as a batch does.
+			others := route == 0 && !direct && !manual && len(d.AltRoutes) > 0
+			d = d.ViaRoute(route)
+			noHost = d.HostMissing() && !others
 		}
 	}
 	a.mu.Unlock()
@@ -4325,6 +4379,13 @@ func (a *App) spawnTerminal(id string, manual, direct bool, extra []string) (*te
 	if cliOff {
 		return nil, fmt.Errorf("この機器は CLI を使わない設定です（機器の編集で「CLI を使う」をオンにしてください）")
 	}
+	// No address yet: no window is opened for a connection that cannot be made.
+	if noRoute {
+		return nil, fmt.Errorf("予備の経路が見つかりません")
+	}
+	if noHost {
+		return nil, errors.New(model.HostMissingMsg)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -4335,6 +4396,9 @@ func (a *App) spawnTerminal(id string, manual, direct bool, extra []string) (*te
 	}
 	if direct {
 		args = append(args, "--direct")
+	}
+	if route > 0 {
+		args = append(args, "--route", fmt.Sprint(route))
 	}
 	cmd := exec.Command(exe, args...)
 	// The window's place in the cascade: five sessions opened in a row used
@@ -4530,7 +4594,7 @@ func (c *childHostKeys) SetHostKey(addr, fp string) {
 // appVersion is recorded in bundle manifests. The About screen has its own
 // copy (APP_VERSION in frontend/dist/app.js) and the exe resource lives in
 // build/windows/winres.json — bump all three together.
-const appVersion = "1.10.14"
+const appVersion = "1.10.15"
 
 // FileImport is what reading one command-set or OS-profile file did. When a
 // set / profile of that name is already there (and differs), nothing was
@@ -5062,8 +5126,10 @@ func (a *App) previewImport(path, targetGroup string, overwriteShared bool) (*Im
 		a.mu.Unlock()
 		return nil, errVaultLocked
 	}
+	// Signed before the preview: it fills kept jump host logins into c.
+	sig := importSig(c)
 	pv.Summary = bundle.Preview(a.inv, c, bundle.Options{TargetGroup: targetGroup, OverwriteShared: overwriteShared})
-	a.importSig = importSig(c)
+	a.importSig = sig
 	a.mu.Unlock()
 	return pv, nil
 }

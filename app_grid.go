@@ -445,6 +445,7 @@ func planGrid(inv *model.Inventory, req GridApply) (*GridReport, []model.Device,
 		if gap, next := csvio.HopGapNext(r.Cells); gap > 0 {
 			addErr(r.UID, fmt.Sprintf("bastion%dHost", gap), fmt.Sprintf("踏み台%dが空のまま踏み台%dがあります。踏み台%dを入力するか、踏み台%dの欄を踏み台%dへ移してください", gap, next, gap, next, gap))
 		}
+		curHost := "" // the address the row's device has now
 		if r.ID != "" {
 			if i, ok := idx[r.ID]; !ok {
 				if !over[r.UID] {
@@ -458,6 +459,10 @@ func planGrid(inv *model.Inventory, req GridApply) (*GridReport, []model.Device,
 					c.conflict = true
 				}
 				d.ID = r.ID
+				curHost = inv.Devices[i].Host
+				// Not a column of the table: the device keeps its other
+				// routes (予備の経路, edited in the device's editor).
+				d.AltRoutes = inv.Devices[i].AltRoutes
 			}
 		}
 		if err := inv.ValidateIn(&d); err != nil {
@@ -468,6 +473,9 @@ func planGrid(inv *model.Inventory, req GridApply) (*GridReport, []model.Device,
 				col = "group"
 			}
 			addErr(r.UID, col, err.Error())
+		} else if curHost != "" && d.HostMissing() {
+			// An emptied cell does not blank the address the device has.
+			addErr(r.UID, "host", model.HostBlankedMsg)
 		}
 		if !profiles[d.OSType] {
 			addErr(r.UID, "osType", fmt.Sprintf("OSタイプ「%s」は登録されていません", d.OSType))

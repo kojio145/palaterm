@@ -1448,9 +1448,41 @@ function editDeviceProfile(dev) {
 function hopKeyMismatch(msg) {
   const s = String(msg || "");
   if (!/ホストキーが前回接続時と異なります/.test(s)) return null;
+  // After a 予備の経路 was tried, the failure in front is that route's (the
+  // usual route's reason follows in brackets): the hop is read from it.
+  // Only what stands before the mismatch is read: the route's name, which
+  // follows it, may say 踏み台 too.
+  const alt = altRouteFailure(s);
+  if (alt) {
+    const at = alt.head.indexOf("ホストキーが前回接続時と異なります");
+    if (at < 0) return null;
+    const h = alt.head.slice(0, at), k = /踏み台(\d+)段目/.exec(h);
+    return /自分の踏み台/.test(h) ? "mine" : k ? parseInt(k[1], 10) : null;
+  }
   if (/自分の踏み台/.test(s)) return "mine";
   const m = /踏み台(\d+)段目/.exec(s);
   return m ? parseInt(m[1], 10) : null;
+}
+// altRouteFailure splits the failure of a device none of whose routes got
+// through (runner.AltRouteFailed): head is the last route's failure, route
+// the number of that 予備の経路 of dev (1-based) and label its name as the
+// backend names it (its own name, or 予備の経路N). route is 0 when dev has
+// no such route or two of that name (which one is not known: nothing is
+// done to either). null for any other message.
+function altRouteFailure(msg, dev) {
+  const s = String(msg || "");
+  const at = s.indexOf(" でも接続できませんでした。通常の経路: ");
+  if (at < 0) return null;
+  const before = s.slice(0, at);
+  let route = 0, label = "";
+  ((dev && dev.altRoutes) || []).forEach((r, i) => {
+    const l = (r.name || "").trim() || "予備の経路" + (i + 1);
+    if (!before.endsWith("（" + l) || l.length < label.length) return;
+    route = l === label ? 0 : i + 1;
+    label = l;
+  });
+  if (!label) label = before.slice(before.lastIndexOf("（") + 1);
+  return { head: before.slice(0, before.length - label.length - 1), route, label };
 }
 // Forget the pinned key of the jump host the message names, after a
 // confirmation that spells out what that means. Resolves true when done.
@@ -1462,11 +1494,17 @@ async function forgetHopKeys(dev, msg) {
     toast(t("この版では踏み台のホストキーを忘れる操作がありません"), "err");
     return false;
   }
+  // A hop of a 予備の経路 is that route's (ClearRouteHopHostKeys).
+  const alt = altRouteFailure(msg, devById(dev.id) || dev);
+  const route = alt ? alt.route : 0;
+  if (alt && !route && !mine) { toast(t("予備の経路が見つかりません"), "err"); return false; }
   const ok = await uiConfirm({
     title: t("踏み台のホストキーを忘れる"),
     message: (mine
       ? t("自分の踏み台のホストキーが前回接続時と変わっています。記録した鍵を忘れると、次の接続で新しい鍵を記録します。")
-      : t("機器「<b>{n}</b>」の踏み台 {k} 段目のホストキーが前回接続時と変わっています。記録した鍵を忘れると、次の接続で新しい鍵を記録します。", { n: esc(dev.name), k: hop }))
+      : alt
+        ? t("機器「<b>{n}</b>」の予備の経路「{r}」の踏み台 {k} 段目のホストキーが前回接続時と変わっています。記録した鍵を忘れると、次の接続で新しい鍵を記録します。", { n: esc(dev.name), r: esc(alt.label), k: hop })
+        : t("機器「<b>{n}</b>」の踏み台 {k} 段目のホストキーが前回接続時と変わっています。記録した鍵を忘れると、次の接続で新しい鍵を記録します。", { n: esc(dev.name), k: hop }))
       + "<br>" + t("<b>踏み台を交換した／OSを再インストールした</b>場合だけ続けてください。心当たりがなければ、なりすましの可能性があるため続けずネットワーク管理者に確認してください。"),
     okLabel: t("踏み台を交換したので忘れる"),
     danger: true,
@@ -1474,6 +1512,7 @@ async function forgetHopKeys(dev, msg) {
   if (!ok) return false;
   try {
     if (mine) await App().ClearMyBastionHostKeys();
+    else if (route) await App().ClearRouteHopHostKeys(dev.id, route, hop - 1);
     else await App().ClearHopHostKeys(dev.id, hop - 1);
     toast(t("踏み台のホストキーを忘れました。次の接続で新しい鍵を記録します"), "ok");
     return true;

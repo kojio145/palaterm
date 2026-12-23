@@ -41,7 +41,8 @@ func DialTunnel(hops []model.Bastion, dev *model.Device, timeout time.Duration, 
 	addr := model.HopAddr(dev.Host, dev.EffectivePort())
 	conn, err := tunnelConn(clients, via, addr, timeout)
 	if err != nil {
-		return fail(fmt.Errorf("機器（%s）: %w", dev.Host, err))
+		// No connection to log into: nothing was refused (NoCredentialRefused).
+		return fail(fmt.Errorf("機器（%s）: %w", dev.Host, &noCredentialError{err}))
 	}
 	if dev.Conn == model.ConnTelnet {
 		return &telnetSession{conn: conn, hops: clients}, nil
@@ -103,7 +104,7 @@ func dialChain(hops []model.Bastion, timeout time.Duration, opts DialOpts) ([]*s
 		}
 		conn, err := tunnelConn(clients, via, addr, timeout)
 		if err != nil {
-			return fail(fmt.Errorf("踏み台%d段目（%s）: %w", i+1, b.Host, err))
+			return fail(fmt.Errorf("踏み台%d段目（%s）: %w", i+1, b.Host, &noCredentialError{err}))
 		}
 		c, err := sshHandshake(conn, name, cfg, timeout)
 		if err != nil {

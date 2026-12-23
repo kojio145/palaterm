@@ -14,6 +14,7 @@ async function bootViewerWindow() {
     <div style="display:flex;align-items:center;gap:8px;padding:6px 12px;background:var(--bg);border-bottom:1px solid var(--border)">
       <div style="color:var(--text);font-size:13px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-tip="${esc(doc.path)}">${esc(t("ログ"))}: ${esc(doc.name)}</div>
       <span id="lv-note" class="pill ok hidden"></span>
+      <select id="lv-cmd" style="width:auto;max-width:260px;font-size:12px;padding:2px 6px" data-tip="${esc(t("ログの中で打ったコマンドの場所へ移動します"))}"></select>
       <label style="display:flex;align-items:center;gap:5px;color:#c7d0dc;font-size:12px;white-space:nowrap"><input type="checkbox" id="lv-wrap" style="width:auto"> ${esc(t("折り返し"))}</label>
       <label style="display:flex;align-items:center;gap:5px;color:#c7d0dc;font-size:12px;white-space:nowrap"><input type="checkbox" id="lv-follow" style="width:auto"> ${esc(t("自動更新（追記を追う）"))}</label>
       <button class="btn sm" id="lv-reload">${esc(t("再読み込み"))}</button>
@@ -70,7 +71,35 @@ async function bootViewerWindow() {
     // The line mark no longer sits on its line once the text changed.
     if (lineMarked) { hl.textContent = ""; lineMarked = false; }
     refind();
+    fillCmds(d.err ? [] : d.commands || []);
   }
+  // コマンドへ移動: the commands typed in the log (Viewer.Load, the prompt
+  // lines the comparison window lists), in the order typed. Filled again
+  // with the text, the choice kept when that command is still there. The
+  // same item chosen again jumps again: the select is reset to its
+  // placeholder when it opens (as the comparison window's).
+  const cmdSel = document.getElementById("lv-cmd");
+  let cmdSig = null, cmdPending = null; // cmdPending: a list that came while the select was open
+  function fillCmds(cmds) {
+    const sig = cmds.map(c => c.line + "\t" + c.name).join("\n");
+    // Not while the list is open (自動更新 would rebuild it under the
+    // mouse): the next load fills it.
+    if (document.activeElement === cmdSel) { cmdPending = cmds; return; }
+    cmdPending = null;
+    if (sig === cmdSig) return;
+    cmdSig = sig;
+    const keep = cmdSel.value || cmdSel.dataset.last || "";
+    cmdSel.innerHTML = `<option value="">${esc(t("-- コマンドへ移動 ({n}) --", { n: cmds.length }))}</option>` + cmds.map(c => `<option value="${c.line}">${esc(c.name)}</option>`).join("");
+    cmdSel.disabled = !cmds.length;
+    if (keep && cmds.some(c => String(c.line) === keep)) cmdSel.value = keep;
+    cmdSel.dataset.last = "";
+  }
+  cmdSel.addEventListener("mousedown", () => { cmdSel.dataset.last = cmdSel.value; cmdSel.value = ""; });
+  cmdSel.addEventListener("blur", () => {
+    if (!cmdSel.value && cmdSel.dataset.last) cmdSel.value = cmdSel.dataset.last;
+    if (cmdPending) setTimeout(() => { if (cmdPending && document.activeElement !== cmdSel) fillCmds(cmdPending); }, 0);
+  });
+  cmdSel.addEventListener("change", () => { if (cmdSel.value) gotoLine(parseInt(cmdSel.value, 10)); });
   show(doc, false);
   async function reload(auto) {
     const d = await V().Load();
