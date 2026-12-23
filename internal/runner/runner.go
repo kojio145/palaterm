@@ -341,7 +341,7 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 	exp, prof, pagerWarn, err, held := r.connectVia(ctx, dev, s, emit, tee, gate)
 	defer func() {
 		if held {
-			gate.leave()
+			gate.leaveOf(dev)
 		}
 	}()
 	// The usual route is down and the device has others: they are tried in
@@ -361,7 +361,7 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 			}
 			a := &opts.alts[i]
 			if held {
-				gate.leave()
+				gate.leaveOf(dev)
 				held = false
 				// On to the same jump host: it gets the moment a retry
 				// gets to let the closed session go (hopSettle).
@@ -830,10 +830,11 @@ func (r *Runner) ConnectTee(ctx context.Context, dev *model.Device, s model.Sett
 // connectVia is connect through gate, the jump host's gate when other
 // devices of the batch go through the same one (nil: none; hopgate.go). The
 // device waits there once that jump host has turned one away; turned away
-// itself while others were on it, it tries once more after one of them has
-// finished — nothing has reached the device, and a refused login is never
-// tried twice (turnedAwayByHop). held: the place at the gate is still
-// taken, and the caller gives it back (gate.leave) when the device is done.
+// itself while others were on it (or just after one left), it tries once
+// more after one of them has finished — nothing has reached the device,
+// and a refused login is never tried twice (turnedAwayByHop). held: the
+// place at the gate is still taken, and the caller gives it back
+// (gate.leaveOf) when the device is done.
 func (r *Runner) connectVia(ctx context.Context, dev *model.Device, s model.Settings, emit EmitFunc, tee func([]byte), gate *hopGate) (exp *expecter, prof profile.Profile, pagerWarn string, err error, held bool) {
 	prof = r.profiles.Get(dev.OSType)
 	if gate == nil {
@@ -845,7 +846,7 @@ func (r *Runner) connectVia(ctx context.Context, dev *model.Device, s model.Sett
 	defer func() {
 		if p := recover(); p != nil {
 			if held {
-				gate.leave()
+				gate.leaveOf(dev)
 			}
 			panic(p)
 		}
@@ -858,33 +859,53 @@ func (r *Runner) connectVia(ctx context.Context, dev *model.Device, s model.Sett
 		}
 		return nil, prof, "", err, false
 	}
+	// through: the jump host let the device in (hopGate.passed).
+	through := func() {
+		if err == nil || (exp != nil && exp.pastHops()) {
+			gate.passed(dev)
+		}
+	}
 	exp, prof, pagerWarn, err = r.connect(ctx, dev, s, emit, tee)
-	if !turnedAwayByHop(ctx, dev, exp, err) || !gate.turnedAway() {
+	if !turnedAwayByHop(ctx, dev, exp, err) {
+		through()
+		return exp, prof, pagerWarn, err, true
+	}
+	again, lowered := gate.turnedAway()
+	if !again {
 		return exp, prof, pagerWarn, err, true
 	}
 	held = false
 	if exp != nil {
 		exp.Close()
 	}
-	r.emit(emit, dev.Name, PhaseQueued, hopBusyMsg(gate.host))
+	if lowered {
+		r.emit(emit, dev.Name, PhaseQueued, hopBusyMsg(gate.host))
+	} else {
+		r.emit(emit, dev.Name, PhaseQueued, hopLateMsg(gate.host))
+	}
 	if held = gate.reenter(ctx); !held {
 		// 中止 while it waited: the first try's (closed) session is what
 		// the result shows.
-		gate.giveBack()
+		gate.giveBack(lowered)
 		return exp, prof, pagerWarn, err, false
 	}
 	if tee != nil {
-		tee([]byte("\r\n" + hopRetryMark + "\r\n"))
+		if lowered {
+			tee([]byte("\r\n" + hopRetryMark + "\r\n"))
+		} else {
+			tee([]byte("\r\n" + hopLateMark + "\r\n"))
+		}
 	}
 	exp, prof, pagerWarn, err = r.connect(ctx, dev, s, emit, tee)
 	switch {
 	case turnedAwayByHop(ctx, dev, exp, err):
-		gate.failedAgain()
+		gate.failedAgain(lowered)
 	case ctx.Err() == nil && (err == nil || (exp != nil && !AtJumpLogin(err))):
-		gate.confirmed() // past the dial: the jump host let it in
+		gate.confirmed(lowered) // past the dial: the jump host let it in
 	default:
-		gate.giveBack() // stopped, or the dial failed otherwise: nothing learned
+		gate.giveBack(lowered) // stopped, or the dial failed otherwise: nothing learned
 	}
+	through()
 	return exp, prof, pagerWarn, err, true
 }
 

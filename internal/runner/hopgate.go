@@ -24,8 +24,9 @@ import (
 // turn. A second failure of the same device is its result, and gives the
 // place back: it was not the jump host's limit (a device that is down).
 //
-// The user's own jump hosts (自分の踏み台) are not gated: every device goes
-// through them, and they take the batch.
+// The user's own jump hosts (自分の踏み台) come second: a device with jump
+// hosts of its own is gated by the nearest of those, one with none by the
+// nearest of the user's (v1.10.17: one of them may be a router too).
 type hopGate struct {
 	mu    sync.Mutex
 	cond  *sync.Cond
@@ -43,6 +44,13 @@ type hopGate struct {
 	proved bool
 	misses int
 	off    bool
+	// left is when a device that had got through the jump host (through:
+	// those still on it) last gave its place back (zero: none yet).
+	// lateMisses counts the second tries after such a leave that failed
+	// the same way in a row: at maxGateMisses there are no more of them.
+	left       time.Time
+	through    map[*model.Device]bool
+	lateMisses int
 }
 
 // maxGateMisses: see hopGate.misses.
@@ -105,23 +113,63 @@ func (g *hopGate) take(ctx context.Context, waiting func(), settle bool) bool {
 // host close the session before it.
 var hopSettle = 500 * time.Millisecond
 
-// leave gives the place back.
+// leave gives the place back (of a device that never got in: leaveOf).
 func (g *hopGate) leave() {
+	g.leaveOf(nil)
+}
+
+// leaveOf gives dev's place back.
+func (g *hopGate) leaveOf(dev *model.Device) {
 	g.mu.Lock()
 	g.inUse--
+	if dev != nil && g.through[dev] {
+		delete(g.through, dev)
+		g.left = time.Now()
+	}
 	g.cond.Broadcast()
 	g.mu.Unlock()
 }
 
+// passed is called for a device that got through the jump host: its leave
+// is one a refusal just after can be put down to (turnedAway). A device
+// the jump host did not let in leaves no login behind.
+func (g *hopGate) passed(dev *model.Device) {
+	g.mu.Lock()
+	if g.through == nil {
+		g.through = map[*model.Device]bool{}
+	}
+	g.through[dev] = true
+	g.mu.Unlock()
+}
+
+// hopLinger is how long after a device left a jump host a refusal there
+// is still put down to that login (see turnedAway).
+var hopLinger = 5 * time.Second
+
 // turnedAway is called by a device the jump host did not let through, its
-// place still held. With no other device there it was not the limit (false:
-// no second try). Else the place is given back and the gate takes one
-// device fewer; the caller enters again for its second try.
-func (g *hopGate) turnedAway() bool {
+// place still held. With no other device there, and none that left a
+// moment ago, it was not the limit (again false: no second try). Else the
+// place is given back and the caller enters again for its second try.
+//
+// lowered: other devices were on the jump host, and the gate takes one
+// device fewer. Not when the others had left already: a jump host lets a
+// login go a moment after the line dropped, and a 接続確認 is through each
+// device so fast that the next one came to a place not free yet (they
+// failed, and passed when the check was run again: v1.10.17). That says
+// nothing of how many the jump host takes at once.
+func (g *hopGate) turnedAway() (again, lowered bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.off || g.inUse <= 1 {
-		return false
+	if g.off {
+		return false, false
+	}
+	if g.inUse <= 1 {
+		if g.left.IsZero() || time.Since(g.left) > hopLinger || g.lateMisses >= maxGateMisses {
+			return false, false
+		}
+		g.inUse--
+		g.cond.Broadcast()
+		return true, false
 	}
 	if g.limit == 0 {
 		g.limit = g.inUse
@@ -132,20 +180,32 @@ func (g *hopGate) turnedAway() bool {
 	}
 	g.inUse--
 	g.cond.Broadcast()
-	return true
+	return true, true
 }
 
 // failedAgain: the second try failed the same way, so the first was not
-// the jump host's limit — the place it cost is given back, and with no
-// refusal left that a second try bore out, the gate is open again.
-func (g *hopGate) failedAgain() {
+// the jump host's limit — the place it cost (lowered, as turnedAway said)
+// is given back, and with no refusal left that a second try bore out, the
+// gate is open again.
+func (g *hopGate) failedAgain(lowered bool) {
 	g.mu.Lock()
-	if g.lowered > 0 {
-		g.lowered--
-		g.limit++
-	}
-	if g.lowered == 0 {
-		g.limit = 0
+	if lowered {
+		if g.lowered > 0 {
+			g.lowered--
+			g.limit++
+		}
+		if g.lowered == 0 {
+			g.limit = 0
+		}
+	} else {
+		// Not the login that had just left either (the jump host went
+		// down): after a few of these in a row the devices fail at once
+		// again, as they did. Nothing was said of the limit: the gate
+		// itself stays as it is.
+		g.lateMisses++
+		g.cond.Broadcast()
+		g.mu.Unlock()
+		return
 	}
 	if !g.proved {
 		if g.misses++; g.misses >= maxGateMisses {
@@ -158,7 +218,11 @@ func (g *hopGate) failedAgain() {
 
 // giveBack returns the place a refusal took off the limit without a word
 // on what it was: the device was stopped before its second try told.
-func (g *hopGate) giveBack() {
+// Nothing to return when the refusal took none (lowered false).
+func (g *hopGate) giveBack(lowered bool) {
+	if !lowered {
+		return
+	}
 	g.mu.Lock()
 	if g.lowered > 0 {
 		g.lowered--
@@ -172,16 +236,20 @@ func (g *hopGate) giveBack() {
 }
 
 // confirmed: a second try was let through — the jump host does limit its
-// logins, and the gate stays.
-func (g *hopGate) confirmed() {
+// logins, and the gate stays (lowered, as turnedAway said: a second try
+// after a device had just left says nothing of the limit).
+func (g *hopGate) confirmed(lowered bool) {
 	g.mu.Lock()
-	g.proved = true
+	if lowered {
+		g.proved = true
+	}
+	g.lateMisses = 0
 	g.mu.Unlock()
 }
 
 // hopGateKey names the jump host a device is gated by: the last one of its
-// chain that is not the user's own ("" for none — no jump host, or only the
-// user's).
+// chain that is not the user's own, or with none such the last of the
+// user's ("" for no jump host).
 func hopGateKey(d *model.Device) string {
 	// Through an SSH tunnel nothing is typed on the hops, and a failure
 	// does not say which end refused: not gated.
@@ -191,6 +259,11 @@ func hopGateKey(d *model.Device) string {
 	hops := d.ActiveBastions()
 	for i := len(hops) - 1; i >= 0; i-- {
 		if b := hops[i]; !b.Mine && strings.TrimSpace(b.Host) != "" {
+			return strings.ToLower(model.HopAddr(strings.TrimSpace(b.Host), b.EffectivePort()))
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		if b := hops[i]; strings.TrimSpace(b.Host) != "" {
 			return strings.ToLower(model.HopAddr(strings.TrimSpace(b.Host), b.EffectivePort()))
 		}
 	}
@@ -221,12 +294,22 @@ func hopBusyMsg(host string) string {
 	return fmt.Sprintf("踏み台（%s）に同時に入れなかったため、ほかの機器が終わるのを待ってやり直します", host)
 }
 
+// hopLateMsg is hopBusyMsg with no other device on the jump host: the one
+// before had only just left.
+func hopLateMsg(host string) string {
+	return fmt.Sprintf("踏み台（%s）に入れなかったため、少し置いてやり直します", host)
+}
+
 func hopWaitMsg(host string) string {
 	return fmt.Sprintf("同じ踏み台（%s）の空きを待っています", host)
 }
 
 // hopRetryMark is the line between the two tries in the device's log.
 const hopRetryMark = "--- PalaTerm: 踏み台に同時に入れなかったため、接続し直します ---"
+
+// hopLateMark is hopRetryMark of a second try with no other device on the
+// jump host (hopLateMsg).
+const hopLateMark = "--- PalaTerm: 踏み台に入れなかったため、接続し直します ---"
 
 // turnedAwayByHop reports a failed connect that a jump host's limit on
 // logins at once explains, and that is safe to try again: no credential
@@ -247,9 +330,9 @@ func turnedAwayByHop(ctx context.Context, dev *model.Device, exp *expecter, err 
 	}
 	if exp == nil {
 		// The first hop is the one dialed: it must be the gated one (not
-		// the user's own in front of it).
+		// a jump host in front of it).
 		hops := dev.ActiveBastions()
-		if len(hops) == 0 || hops[0].Mine || session.MismatchedHostKey(err) != "" {
+		if len(hops) == 0 || session.MismatchedHostKey(err) != "" {
 			return false
 		}
 		if strings.ToLower(model.HopAddr(strings.TrimSpace(hops[0].Host), hops[0].EffectivePort())) != hopGateKey(dev) {

@@ -100,6 +100,7 @@ const I18N_EN_PATTERNS = [
   [/^コマンドセット「(.+?)」が見つからないためログインのみ$/, 'Command set "$1" not found: login only'],
   [/^同じ COM ポート（(.+?)）の機器が終わるのを待っています$/, "Waiting for the device on the same COM port ($1) to finish"],
   [/^踏み台（(.+?)）に同時に入れなかったため、ほかの機器が終わるのを待ってやり直します$/, "The jump host ($1) did not take this many logins at once: trying again after another device finishes"],
+  [/^踏み台（(.+?)）に入れなかったため、少し置いてやり直します$/, "The jump host ($1) did not let this device in: trying again in a moment"],
   [/^同じ踏み台（(.+?)）の空きを待っています$/, "Waiting for a free place on the same jump host ($1)"],
   // 予備の経路 (v1.10.15)
   [/^通常の経路で接続できなかったため、(.+?) で接続しました（通常の経路: ([\s\S]*)）$/, (m, a, b) => `The usual route could not be reached: connected by ${routeEN(a)} (usual route: ${terrEN(b)})`],

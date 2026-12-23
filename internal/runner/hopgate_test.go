@@ -21,6 +21,14 @@ import (
 // soon as it is made. peak is the most it served at once.
 func fakeLimitedBastion(t *testing.T, limit int) (addr string, peak func() int, stop func()) {
 	t.Helper()
+	return fakeLingeringBastion(t, limit, 0)
+}
+
+// fakeLingeringBastion is fakeLimitedBastion whose place is free only
+// linger after the session on it closed, as a router lets a VTY line go a
+// moment after the login on it left.
+func fakeLingeringBastion(t *testing.T, limit int, linger time.Duration) (addr string, peak func() int, stop func()) {
+	t.Helper()
 	cfg := &ssh.ServerConfig{NoClientAuth: true}
 	cfg.AddHostKey(testSigner(t))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -46,6 +54,7 @@ func fakeLimitedBastion(t *testing.T, limit int) (addr string, peak func() int, 
 			mu.Unlock()
 			go func() {
 				serveBastion(conn, cfg, "lab-jump$ ", nil)
+				time.Sleep(linger)
 				mu.Lock()
 				active--
 				mu.Unlock()
@@ -139,12 +148,12 @@ func TestHopGateCountsDownAndBack(t *testing.T) {
 	if !g.enter(ctx, nil) {
 		t.Fatal("an open gate refused")
 	}
-	if g.turnedAway() {
+	if again, _ := g.turnedAway(); again {
 		t.Error("a device alone on the jump host gets a second try")
 	}
 	g.enter(ctx, nil)
 	g.enter(ctx, nil) // three on it
-	if !g.turnedAway() || g.limit != 2 || g.inUse != 2 {
+	if again, lowered := g.turnedAway(); !again || !lowered || g.limit != 2 || g.inUse != 2 {
 		t.Fatalf("after one refusal: limit=%d inUse=%d, want 2 and 2", g.limit, g.inUse)
 	}
 	entered := make(chan bool, 1)
@@ -159,7 +168,7 @@ func TestHopGateCountsDownAndBack(t *testing.T) {
 		t.Fatal("not let in after a place was given back")
 	}
 	// The second try failed too: it was not the limit, the gate is open again.
-	g.failedAgain()
+	g.failedAgain(true)
 	if g.limit != 0 {
 		t.Errorf("limit=%d after a second failure, want 0 (open)", g.limit)
 	}
@@ -172,13 +181,13 @@ func TestHopGateCountsDownAndBack(t *testing.T) {
 	}
 }
 
-// The user's own jump hosts take the whole batch: only a device's own
-// last jump host is gated.
-func TestHopGateKeySkipsTheUsersOwnJumpHost(t *testing.T) {
+// A device's own last jump host is the gated one; with none, the last of
+// the user's own.
+func TestHopGateKeyPrefersTheDevicesOwnJumpHost(t *testing.T) {
 	d := &model.Device{Name: "lab-sw1", Host: "192.0.2.21", Conn: model.ConnSSH, Bastions: []model.Bastion{
 		{Method: model.BastionSSH, Host: "jump1", Username: "ops", Mine: true}}}
-	if k := hopGateKey(d); k != "" {
-		t.Errorf("own jump host gated: %q", k)
+	if k := hopGateKey(d); k != "jump1:22" {
+		t.Errorf("only the user's jump host: key = %q", k)
 	}
 	d.Bastions = append(d.Bastions, model.Bastion{Method: model.BastionSSH, Host: "192.0.2.10", Username: "ops"})
 	if k := hopGateKey(d); k != "192.0.2.10:22" {
@@ -290,12 +299,12 @@ func TestHopGateGoesOffWhenSecondTriesKeepFailing(t *testing.T) {
 	for i := 0; i < maxGateMisses; i++ {
 		g.enter(ctx, nil)
 		g.enter(ctx, nil)
-		if !g.turnedAway() {
+		if again, _ := g.turnedAway(); !again {
 			t.Fatalf("round %d: no second try", i)
 		}
 		g.leave() // the other device finishes: the place for the second try
 		g.enter(ctx, nil)
-		g.failedAgain()
+		g.failedAgain(true)
 		g.leave()
 	}
 	if !g.off || g.limit != 0 || g.inUse != 0 {
@@ -303,19 +312,19 @@ func TestHopGateGoesOffWhenSecondTriesKeepFailing(t *testing.T) {
 	}
 	g.enter(ctx, nil)
 	g.enter(ctx, nil)
-	if g.turnedAway() {
+	if again, _ := g.turnedAway(); again {
 		t.Error("a second try after the gate went off")
 	}
 	// A second try that got through first keeps the gate.
 	p := newHopGate("192.0.2.11:22")
-	p.confirmed()
+	p.confirmed(true)
 	for i := 0; i < maxGateMisses+1; i++ {
 		p.enter(ctx, nil)
 		p.enter(ctx, nil)
 		p.turnedAway()
 		p.leave() // the other device finishes: the place for the second try
 		p.enter(ctx, nil)
-		p.failedAgain()
+		p.failedAgain(true)
 		p.leave()
 	}
 	if p.off {
@@ -553,6 +562,220 @@ func TestBatchDeadDeviceBehindAFullJumpHost(t *testing.T) {
 		bStop()
 		for _, s := range stops {
 			s()
+		}
+	}
+}
+
+// 接続確認のみ: each device is through in a moment, so the next one comes
+// to a jump host that has not let the last login go yet and is turned away
+// with no other device there. It is tried once more (until v1.10.16 it
+// failed, and passed when the check was run again).
+func TestDryRunThroughAJumpHostThatLetsGoLate(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			bAddr, peak, bStop := fakeLingeringBastion(t, limit, 150*time.Millisecond)
+			defer bStop()
+			var addrs []string
+			for i := 0; i < 5; i++ {
+				a, stop := fakeTelnetDevice(t)
+				defer stop()
+				addrs = append(addrs, a)
+			}
+			// The same through a jump host of the device and through the
+			// user's own (自分の踏み台) alone.
+			for _, mine := range []bool{false, true} {
+				inv := gateInventory(t, bAddr, addrs)
+				inv.Settings.MaxParallel = limit
+				for i := range inv.Devices {
+					inv.Devices[i].Bastions[0].Mine = mine
+				}
+				res, _ := New(testRegistry()).RunBatchOpts(context.Background(), inv, Options{DryRun: true}, nil)
+				for _, r := range res {
+					if !r.Success {
+						t.Errorf("mine=%v %s failed: %s", mine, r.Device, r.Error)
+					}
+				}
+				time.Sleep(300 * time.Millisecond) // the last login is let go
+			}
+			if peak() > limit {
+				t.Errorf("the jump host served %d at once, limit %d", peak(), limit)
+			}
+		})
+	}
+}
+
+// The user's own jump host (自分の踏み台) with a login limit, and no jump
+// host of the devices behind it: gated as a device's own is (until
+// v1.10.16 the devices it turned away failed).
+func TestBatchThroughTheUsersOwnJumpHostWithALoginLimit(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			bAddr, peak, bStop := fakeLimitedBastion(t, limit)
+			defer bStop()
+			var addrs []string
+			for i := 0; i < 5; i++ {
+				a, stop := fakeTelnetDevice(t)
+				defer stop()
+				addrs = append(addrs, a)
+			}
+			inv := gateInventory(t, bAddr, addrs)
+			for i := range inv.Devices {
+				inv.Devices[i].Bastions[0].Mine = true
+			}
+			res, _ := New(testRegistry()).RunBatchOpts(context.Background(), inv, Options{}, nil)
+			for _, r := range res {
+				if !r.Success {
+					t.Errorf("%s failed: %s", r.Device, r.Error)
+				}
+			}
+			if peak() > limit {
+				t.Errorf("the jump host served %d at once, limit %d", peak(), limit)
+			}
+		})
+	}
+}
+
+// Turned away with no other device on the jump host, but one that left a
+// moment ago: a second try, and the gate takes as many as before.
+func TestHopGateSecondTryAfterADeviceJustLeft(t *testing.T) {
+	g := newHopGate("192.0.2.10:22")
+	ctx := context.Background()
+	d1, d2 := &model.Device{Name: "lab-sw1"}, &model.Device{Name: "lab-sw2"}
+	g.enter(ctx, nil)
+	g.leaveOf(d1) // one the jump host did not let in: no login left behind
+	g.enter(ctx, nil)
+	if again, _ := g.turnedAway(); again {
+		t.Fatal("a second try after a device that never got through left")
+	}
+	g.passed(d1)
+	g.leaveOf(d1)
+	g.enter(ctx, nil)
+	again, lowered := g.turnedAway()
+	if !again || lowered || g.limit != 0 || g.inUse != 0 {
+		t.Fatalf("again=%v lowered=%v limit=%d inUse=%d, want a second try and an open gate", again, lowered, g.limit, g.inUse)
+	}
+	// One that never got in leaves while another is through: the leave
+	// that counts is the other's, later.
+	g.enter(ctx, nil)
+	g.passed(d1)
+	g.enter(ctx, nil)
+	g.leaveOf(d2)
+	g.left = time.Now().Add(-2 * hopLinger)
+	g.leaveOf(d1)
+	g.enter(ctx, nil)
+	if again, _ := g.turnedAway(); !again {
+		t.Fatal("no second try just after the device that was through left")
+	}
+	// Another device's refusal (the limit, 1 taken off) is not given back
+	// by this one's second failure, and the gate is not counted down to off.
+	g.enter(ctx, nil)
+	g.enter(ctx, nil)
+	g.enter(ctx, nil)
+	g.turnedAway() // limit 2
+	g.failedAgain(false)
+	if g.limit != 2 || g.lowered != 1 || g.misses != 0 {
+		t.Errorf("limit=%d lowered=%d misses=%d after a second failure that lowered nothing, want 2, 1 and 0", g.limit, g.lowered, g.misses)
+	}
+	g.giveBack(false)
+	if g.limit != 2 {
+		t.Errorf("limit=%d after giveBack(false), want 2", g.limit)
+	}
+	g.confirmed(false)
+	if g.proved {
+		t.Error("a second try after a device had just left proved the limit")
+	}
+	// Long after the last one left it is not that login any more.
+	old := newHopGate("192.0.2.11:22")
+	old.enter(ctx, nil)
+	old.passed(d1)
+	old.leaveOf(d1)
+	old.left = time.Now().Add(-2 * hopLinger)
+	old.enter(ctx, nil)
+	if again, _ := old.turnedAway(); again {
+		t.Error("a second try long after the last device left")
+	}
+	// Second tries that keep failing end; one that got through starts the
+	// count again.
+	p := newHopGate("192.0.2.12:22")
+	round := func() bool {
+		p.enter(ctx, nil)
+		p.passed(d1)
+		p.leaveOf(d1)
+		p.enter(ctx, nil)
+		again, _ := p.turnedAway()
+		if again {
+			p.enter(ctx, nil)
+		}
+		return again
+	}
+	for i := 0; i < maxGateMisses; i++ {
+		if !round() {
+			t.Fatalf("round %d: no second try", i)
+		}
+		p.failedAgain(false)
+		p.leave()
+	}
+	if round() {
+		t.Error("a second try after three in a row failed the same way")
+	}
+	p.leave()
+	if p.off {
+		t.Error("the gate went off for second tries that lowered nothing")
+	}
+	p.confirmed(false)
+	if !round() {
+		t.Error("no second try after one got through again")
+	}
+}
+
+// The user's own jump host turns the password down: every device is at it
+// once, however the batch is paced (a second wrong password is one step
+// nearer a lockout).
+func TestRefusedLoginAtTheUsersOwnJumpHostIsNotRetried(t *testing.T) {
+	cfg := &ssh.ServerConfig{PasswordCallback: func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+		return nil, fmt.Errorf("denied")
+	}}
+	cfg.AddHostKey(testSigner(t))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var conns atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func() {
+				defer c.Close()
+				if sc, _, _, err := ssh.NewServerConn(c, cfg); err == nil {
+					sc.Close()
+				}
+			}()
+		}
+	}()
+	for _, par := range []int{1, 6} {
+		conns.Store(0)
+		var addrs []string
+		for i := 0; i < 6; i++ {
+			addrs = append(addrs, fmt.Sprintf("192.0.2.%d:23", 21+i))
+		}
+		inv := gateInventory(t, ln.Addr().String(), addrs)
+		inv.Settings.MaxParallel = par
+		for i := range inv.Devices {
+			inv.Devices[i].Bastions[0].Mine = true
+		}
+		res, _ := New(testRegistry()).RunBatchOpts(context.Background(), inv, Options{DryRun: true}, nil)
+		for _, r := range res {
+			if r.Success {
+				t.Errorf("parallel %d: %s passed", par, r.Device)
+			}
+		}
+		if n := conns.Load(); n != 6 {
+			t.Errorf("parallel %d: the jump host was dialed %d times for 6 devices", par, n)
 		}
 	}
 }
