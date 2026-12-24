@@ -1478,7 +1478,7 @@ function editDevice(dev, preGroup, template, nextOf) {
   syncCredMode();
 
   // ---- 予備の経路 (altroutes.js) ----
-  const routesEd = altRoutesEditor(node.querySelector("#routes-host"), node.querySelector("#add-route"), d.altRoutes, dev);
+  const routesEd = altRoutesEditor(node.querySelector("#routes-host"), node.querySelector("#add-route"), d.altRoutes, dev, () => node.querySelector("#f-mybastion").checked);
   // ---- bastion chain (up to 5 hops) ----
   const bhost = node.querySelector("#bastions-host");
   const addBtn = node.querySelector("#add-bastion");

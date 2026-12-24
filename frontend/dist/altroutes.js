@@ -7,9 +7,12 @@
 // and returns { collect() }: the routes as they are to be saved. What the
 // form does not show of a hop (SSH key, old ciphers) is kept as it was.
 //
+// usualMine() tells whether the usual route is set to go through the own
+// jump hosts now (the form's checkbox).
+//
 // dev is the saved device being edited (null for a new one): a hop that is
 // saved with it gets この踏み台のホストキーを忘れる (ClearRouteHopHostKeys).
-function altRoutesEditor(host, addBtn, initial, dev) {
+function altRoutesEditor(host, addBtn, initial, dev, usualMine) {
   // _at: where the route / the hop is in the saved device (the key is
   // forgotten there), _mine: whether the saved route goes through the own
   // jump hosts. Routes and hops added in the form have none.
@@ -108,10 +111,13 @@ function altRoutesEditor(host, addBtn, initial, dev) {
         catch (e) { toast(terr(e), "err"); }
       });
     });
+    wirePasswordToggles(host);
   }
   addBtn.onclick = () => {
     sync();
-    routes.push({ bastions: [] });
+    // A new route starts through the own jump hosts when the usual route
+    // goes through them now: what is behind them is seldom reached without.
+    routes.push({ bastions: [], useMyBastion: !!(usualMine && usualMine()) });
     render();
     const cards = host.querySelectorAll("[data-route]");
     cards[cards.length - 1].querySelector(".ar-host").focus();
