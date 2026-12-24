@@ -2638,6 +2638,9 @@ function renderSettings() {
         <div class="field"><label>${esc(t("コマンドタイムアウト（秒）"))}</label><input id="set-cmt" type="number" value="${s.commandTimeout ?? 30}"></div>
         <div class="field"><label>${esc(t("ログイン待ち（秒・0 = コマンドタイムアウトと同じ）"))}${hintI(t("踏み台の通過・ユーザー名とパスワードの質問・最初のプロンプトを待つ上限です。応答しない機器を早めに「ログイン失敗」にしたいときだけ短くしてください。コマンドの待ち時間（コマンドタイムアウト）は変わりません"))}</label><input id="set-login" type="number" min="0" value="${s.loginTimeout || 0}"></div>
       </div>
+      <div class="grid-2">
+        <div class="field"><label>${esc(t("予備の経路へ切り替えるまでの待ち（秒）"))}${hintI(t("予備の経路がある機器で、踏み台から機器へのジャンプに応答がないとき（telnet が Trying のまま・ssh が何も表示しない）、この秒数（3 秒未満は 3 秒）で通常の経路をあきらめて予備の経路へ進みます。SSH の準備に時間がかかる機器で早く切り替わりすぎるときは長くしてください。予備の経路が無い機器の待ち方は変わりません"))}</label><input id="set-alt" type="number" min="1" value="${s.altRouteWait || 5}"></div>
+      </div>
       <div class="field"><label>${esc(t("貼り付けの行間待ち（ミリ秒）"))}${hintI(t("複数行を貼り付けたとき、1 行送るごとに待つ時間です。9600bps のコンソールに一度に流すと文字が欠けるため、シリアルは既定で 100 ミリ秒待ちます。1 文字ずつの打鍵や Enter だけの送信は待ちません。0 で待ちません"))}</label>
         <div class="row-inline" style="gap:14px;flex-wrap:wrap;align-items:center">
           <span class="muted" style="font-size:12px;white-space:nowrap">${esc(t("シリアル"))}</span><input id="set-pd-ser" type="number" min="0" max="5000" style="width:110px" value="${(s.pasteLineDelayMs || 0) < 0 ? 0 : (s.pasteLineDelayMs || 100)}">
@@ -2725,7 +2728,7 @@ function renderSettings() {
 
   // Track unsaved edits so tab switches can warn (see canLeaveSettings).
   settingsDirty = myLoginsDirty = false;
-  ["set-par", "set-ct", "set-cmt", "set-login", "set-pd-ser", "set-pd-net", "set-dir", "set-tmpl", "set-dtmpl", "set-lock", "set-mask", "set-rc-off", "set-rc-confirm", "set-tile-bcast", "set-tile-keep", "set-st-before", "set-st-work", "set-st-after", "set-st-sched", "set-st-none", "set-join-h", "set-join-off"].forEach(id => {
+  ["set-par", "set-ct", "set-cmt", "set-login", "set-alt", "set-pd-ser", "set-pd-net", "set-dir", "set-tmpl", "set-dtmpl", "set-lock", "set-mask", "set-rc-off", "set-rc-confirm", "set-tile-bcast", "set-tile-keep", "set-st-before", "set-st-work", "set-st-after", "set-st-sched", "set-st-none", "set-join-h", "set-join-off"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("input", () => { settingsDirty = true; });
   });
@@ -2771,6 +2774,8 @@ function renderSettings() {
     if (commandTimeout === null) return;
     const loginTimeout = num("set-login", 0, 0, 3600, t("ログイン待ち"));
     if (loginTimeout === null) return;
+    const altRouteWait = num("set-alt", 5, 1, 3600, t("予備の経路へ切り替えるまでの待ち"));
+    if (altRouteWait === null) return;
     // The field shows the wait that applies; it is stored as the backend
     // reads it (0 = the default 100 ms, -1 = none).
     const pdSer = num("set-pd-ser", 100, 0, 5000, t("貼り付けの行間待ち（シリアル）"));
@@ -2784,6 +2789,7 @@ function renderSettings() {
       connectTimeout,
       commandTimeout,
       loginTimeout,
+      altRouteWait,
       pasteLineDelayMs: pdSer === 0 ? -1 : (pdSer === 100 ? 0 : pdSer),
       pasteLineDelayNetMs: pdNet,
       // Without the quotes Explorer's パスのコピー puts around it (the

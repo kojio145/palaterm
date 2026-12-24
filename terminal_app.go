@@ -648,7 +648,13 @@ func (t *Term) connect(pw string) {
 		runtime.EventsEmit(t.ctx, "term:data", termMsg{Device: t.label,
 			Data: base64.StdEncoding.EncodeToString([]byte(runpkg.RedactAll(string(b), secrets)))})
 	}
-	exp, prof, err := t.runner.ConnectTee(ctx, dev, inv.Settings, tee)
+	// With another route to go on to, a jump left unanswered gives this
+	// one up early (Settings.AltRouteWait); the last route waits as always.
+	set := inv.Settings
+	if len(alts) > 0 {
+		set.JumpGiveUp = set.AltRouteWaitDur()
+	}
+	exp, prof, err := t.runner.ConnectTee(ctx, dev, set, tee)
 	// The usual route is down and the device has others (予備の経路): they
 	// are tried in their order, as a batch does (runner/altroute.go). Not
 	// when the route was chosen for the window (ViaRoute / 踏み台を使わない
@@ -669,7 +675,10 @@ func (t *Term) connect(pw string) {
 		dev, via = &alts[i], alts[i].Via
 		// The page writes the line (in its language): term:route.
 		runtime.EventsEmit(t.ctx, "term:route", via)
-		exp, prof, err = t.runner.ConnectTee(ctx, dev, inv.Settings, tee)
+		if set.JumpGiveUp = 0; i+1 < len(alts) {
+			set.JumpGiveUp = set.AltRouteWaitDur()
+		}
+		exp, prof, err = t.runner.ConnectTee(ctx, dev, set, tee)
 		t.mu.Lock()
 		t.dev = dev
 		t.mu.Unlock()

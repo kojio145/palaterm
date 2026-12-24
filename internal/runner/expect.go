@@ -92,6 +92,8 @@ type expecter struct {
 	// jumped: a jump command was typed (setJumpTyped), the last one at jumpAt.
 	jumped bool
 	jumpAt int
+	// jumpTime: when that jump command was typed.
+	jumpTime time.Time
 	// hostKeyUntil, until that time, has Expect answer the host-key
 	// question of a hop's ssh that came too late for jumpToKey to see (see
 	// watchHostKey). Zero: not watched.
@@ -356,6 +358,7 @@ func (e *expecter) setJumpTyped(cmd string) {
 	}
 	e.mu.Lock()
 	e.jumpAt, e.jumped = e.dropped+e.transcript.Len(), true
+	e.jumpTime = time.Now()
 	e.jumpCmd = strings.Join(words, " ")
 	e.mu.Unlock()
 }
@@ -464,6 +467,59 @@ func (e *expecter) askedSinceJump() bool {
 	jumped, at := e.jumped, e.jumpAt
 	e.mu.Unlock()
 	return jumped && reCredAsked.MatchString(e.Since(at))
+}
+
+// jumpUnanswered reports that the jump command last typed has had no
+// answer: nothing has arrived since it but its own echo and the hop still
+// trying (see jumpUnanswered below). A credential asked for is an answer
+// whatever line it stands on: on a hop that does not echo, the first line
+// "ops@192.0.2.1's password:" has the command's word in it.
+func (e *expecter) jumpUnanswered() bool {
+	e.mu.Lock()
+	jumped, at, cmd := e.jumped, e.jumpAt, e.jumpCmd
+	e.mu.Unlock()
+	if !jumped {
+		return false
+	}
+	text := e.Since(at)
+	return !reCredAsked.MatchString(text) && jumpUnanswered(text, cmd)
+}
+
+// jumpAge is how long ago the jump command last typed was typed.
+func (e *expecter) jumpAge() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return time.Since(e.jumpTime)
+}
+
+// reTrying is a hop's telnet saying it is on its way and no more — Linux
+// "Trying 192.0.2.1...", Cisco IOS "Trying 192.0.2.1 ... " (which adds
+// "Open" on that line once connected: not this).
+var reTrying = regexp.MustCompile(`(?i)^trying\b.*\.\.\.$`)
+
+// jumpUnanswered reports that text, what arrived since a jump command was
+// typed, holds nothing of the far end: the command's echo (a first line
+// with one of typed, the command's program words) and the hop's "Trying"
+// lines only.
+func jumpUnanswered(text, typed string) bool {
+	first := true
+	for _, line := range strings.FieldsFunc(cleanTerminal(text), func(r rune) bool { return r == '\r' || r == '\n' }) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		echo := false
+		if first {
+			for _, w := range strings.Fields(typed) {
+				echo = echo || strings.Contains(line, w)
+			}
+		}
+		first = false
+		if !echo && !reTrying.MatchString(line) {
+			return false
+		}
+	}
+	return true
 }
 
 // pastHops reports that the jump to the device itself was begun.

@@ -2753,6 +2753,9 @@ func checkSettingsRanges(s model.Settings) error {
 	if s.LoginTimeout < 0 || s.LoginTimeout > maxTimeoutSec {
 		return fmt.Errorf("ログイン待ちは 0〜%d 秒で入力してください（0 = コマンドタイムアウトと同じ）", maxTimeoutSec)
 	}
+	if s.AltRouteWait < 0 || s.AltRouteWait > maxTimeoutSec {
+		return fmt.Errorf("予備の経路へ切り替えるまでの待ちは 1〜%d 秒で入力してください", maxTimeoutSec)
+	}
 	if err := s.ValidatePasteLineDelay(); err != nil {
 		return err
 	}
@@ -4594,7 +4597,7 @@ func (c *childHostKeys) SetHostKey(addr, fp string) {
 // appVersion is recorded in bundle manifests. The About screen has its own
 // copy (APP_VERSION in frontend/dist/app.js) and the exe resource lives in
 // build/windows/winres.json — bump all three together.
-const appVersion = "1.10.17"
+const appVersion = "1.10.18"
 
 // FileImport is what reading one command-set or OS-profile file did. When a
 // set / profile of that name is already there (and differs), nothing was

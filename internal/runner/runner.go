@@ -338,6 +338,12 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 	// A jump host other devices of the batch go through too: the device
 	// waits there once that jump host has turned one away (connectVia).
 	gate := opts.gate
+	// With another route to go on to, a jump left unanswered gives this
+	// one up early (Settings.AltRouteWait); the last route waits as always.
+	wait := s.AltRouteWaitDur()
+	if len(opts.alts) > 0 {
+		s.JumpGiveUp = wait
+	}
 	exp, prof, pagerWarn, err, held := r.connectVia(ctx, dev, s, emit, tee, gate)
 	defer func() {
 		if held {
@@ -377,6 +383,9 @@ func (r *Runner) runDevice(ctx context.Context, dev *model.Device, set *model.Co
 			// The other route's jump host has its gate too (a backup router
 			// many devices fall back to at once).
 			dev, res.Route, gate = &a.dev, a.label, a.gate
+			if s.JumpGiveUp = 0; i+1 < len(opts.alts) {
+				s.JumpGiveUp = wait
+			}
 			exp, prof, pagerWarn, err, held = r.connectVia(ctx, dev, s, emit, tee, gate)
 		}
 		switch {
@@ -953,6 +962,13 @@ func (r *Runner) connect(ctx context.Context, dev *model.Device, s model.Setting
 		defer exp.watchHostKey(time.Time{})
 		if hop, err = r.traverseBastions(ctx, exp, bastions, dev, loginTimeout); err != nil {
 			return exp, prof, "", &hopError{err}
+		}
+		// Another route follows this one (予備の経路): a jump that stays
+		// unanswered is not waited out to the end of the login wait.
+		if s.JumpGiveUp > 0 {
+			if err := awaitJumpAnswer(ctx, exp, dev.Host, min(s.JumpGiveUp, loginTimeout)); err != nil {
+				return exp, prof, "", fmt.Errorf("機器へのジャンプに失敗: %w", err)
+			}
 		}
 	}
 

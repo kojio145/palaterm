@@ -2858,6 +2858,7 @@ I18N_EN_PATTERNS.push(
 // unwritable log folder, a bug stopping one device, serial port and SSH
 // authentication messages (internal/runner, internal/session).
 I18N_EN_PATTERNS.push(
+  [/踏み台から (.+?) へのジャンプに、(\d+) 秒待っても応答がありませんでした/, "The jump from the jump host to $1 had no answer after $2 seconds"],
   [/踏み台から (.+?) へ接続できませんでした（踏み台の表示: (".*?")）。/, "Could not connect from the jump host to $1 (the jump host showed $2). "],
   [/踏み台から (.+?) へ接続できず、踏み台のプロンプト（(".*?")）に戻りました。アドレスとポート、踏み台からその機器へ通信できるか（経路・アクセス制限）を確認してください/,
     "Could not connect from the jump host to $1: it went back to the jump host's prompt ($2). Check the address and port, and that the jump host can reach the device (routing, access restrictions)."],
@@ -3067,6 +3068,9 @@ Object.assign(I18N_EN, {
   "機器が日本語を Shift_JIS で出すときだけ Shift_JIS にします。画面表示・ログ・送るコマンドを変換します（ログは UTF-8 で保存）。通常は UTF-8 のままにしてください": "Choose Shift_JIS only for a device that writes Japanese in Shift_JIS. The display, the log and the commands sent are converted (the log is saved as UTF-8). Leave UTF-8 otherwise",
   "ログイン待ち（秒・0 = コマンドタイムアウトと同じ）": "Login wait (s; 0 = same as the command timeout)",
   "ログイン待ち": "Login wait",
+  "予備の経路へ切り替えるまでの待ち（秒）": "Wait before going on to another route (s)",
+  "予備の経路へ切り替えるまでの待ち": "The wait before going on to another route",
+  "予備の経路がある機器で、踏み台から機器へのジャンプに応答がないとき（telnet が Trying のまま・ssh が何も表示しない）、この秒数（3 秒未満は 3 秒）で通常の経路をあきらめて予備の経路へ進みます。SSH の準備に時間がかかる機器で早く切り替わりすぎるときは長くしてください。予備の経路が無い機器の待ち方は変わりません": "For a device with other routes: when the jump from the jump host to the device gets no answer (telnet stays at Trying, ssh shows nothing), the usual route is given up after this many seconds (3 at the least) and the next route is tried. Make it longer if a device whose SSH takes long to set up is given up too soon. A device with no other route waits as before",
   "踏み台の通過・ユーザー名とパスワードの質問・最初のプロンプトを待つ上限です。応答しない機器を早めに「ログイン失敗」にしたいときだけ短くしてください。コマンドの待ち時間（コマンドタイムアウト）は変わりません": "The bound on each wait of the login: passing a jump host, the username and password questions, the first prompt. Shorten it only to report a device that never answers as a failed login sooner. The commands' own wait (the command timeout) is unchanged",
   "貼り付けの行間待ち（ミリ秒）": "Pause between pasted lines (ms)",
   "貼り付けの行間待ち（シリアル）": "Pause between pasted lines (serial)",
@@ -3075,6 +3079,7 @@ Object.assign(I18N_EN, {
   "文字コードは UTF-8 / Shift_JIS か空欄です": "The character set is UTF-8 / Shift_JIS or empty",
 });
 I18N_EN_PATTERNS.push(
+  [/^予備の経路へ切り替えるまでの待ちは 1〜(\d+) 秒で入力してください$/, "Enter a wait before going on to another route from 1 to $1 seconds"],
   [/^ログイン待ちは 0〜(\d+) 秒で入力してください（0 = コマンドタイムアウトと同じ）$/, "Enter a login wait from 0 to $1 seconds (0 = same as the command timeout)"],
   [/^貼り付けの行間待ち（シリアル）は 0〜(\d+) ミリ秒（0 = 既定の (\d+) ミリ秒、-1 = 待たない）で指定してください: (-?\d+)$/, "The pause between pasted lines (serial) must be 0–$1 ms (0 = the default of $2 ms, -1 = none): $3"],
   [/^貼り付けの行間待ち（SSH・Telnet）は 0〜(\d+) ミリ秒（0 = 待たない）で指定してください: (-?\d+)$/, "The pause between pasted lines (SSH / Telnet) must be 0–$1 ms (0 = none): $2"],

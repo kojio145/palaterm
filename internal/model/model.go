@@ -1192,6 +1192,16 @@ type Settings struct {
 	// a row; a shorter login wait ends it sooner without touching the
 	// commands' own limit.
 	LoginTimeout int `json:"loginTimeout,omitempty"`
+	// AltRouteWait is how long, in seconds, a device with another route
+	// (予備の経路) to go on to waits for the jump typed on its jump host
+	// to be answered — the hop's telnet still at "Trying 192.0.2.1...",
+	// its ssh saying nothing — before that route counts as down; 0 = the
+	// default (DefaultAltRouteWait). A device with no other route to go on
+	// to waits as it always did.
+	AltRouteWait int `json:"altRouteWait,omitempty"`
+	// JumpGiveUp is AltRouteWait for the connect at hand, set by whoever
+	// has another route to go on to (never saved; 0 = wait as always).
+	JumpGiveUp time.Duration `json:"-"`
 	// PasteLineDelayMs / PasteLineDelayNetMs: how long an interactive window
 	// waits after each line of a multi-line paste before sending the next,
 	// on a serial console and over SSH/Telnet. A 9600-baud console that gets
@@ -1293,6 +1303,17 @@ func (s Settings) ValidatePasteLineDelay() error {
 		return fmt.Errorf("貼り付けの行間待ち（SSH・Telnet）は 0〜%d ミリ秒（0 = 待たない）で指定してください: %d", MaxPasteLineDelayMs, s.PasteLineDelayNetMs)
 	}
 	return nil
+}
+
+// DefaultAltRouteWait is the AltRouteWait of a Settings that has none.
+const DefaultAltRouteWait = 5
+
+// AltRouteWaitDur is AltRouteWait as a duration, its default applied.
+func (s Settings) AltRouteWaitDur() time.Duration {
+	if s.AltRouteWait > 0 {
+		return time.Duration(s.AltRouteWait) * time.Second
+	}
+	return DefaultAltRouteWait * time.Second
 }
 
 // LoginWait is the bound on each login wait: LoginTimeout when set, else

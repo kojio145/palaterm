@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kojio145/palaterm/internal/model"
 	"github.com/kojio145/palaterm/internal/session"
@@ -60,6 +61,33 @@ func AltRouteFailed(err error, label string, first error) error {
 // returned).
 func RouteDown(ctx context.Context, dev *model.Device, exp *expecter, err error) bool {
 	return routeDown(ctx, dev, exp, err)
+}
+
+// awaitJumpAnswer is the wait of a device that has another route to go on
+// to (wait: Settings.JumpGiveUp, the login wait at most) for the jump just
+// typed on its last jump host to be answered — the hop's telnet still at
+// "Trying 192.0.2.1..." (a Linux hop goes on for two minutes before it
+// says "Connection timed out"), its ssh saying nothing. Anything of the far end or of the hop — a login
+// prompt, a banner, "Connected", a host-key question, the hop's words for
+// a failed jump — ends it with nil: the login goes on from there as it
+// always did. Still nothing but the command's echo and the hop's "Trying"
+// (jumpUnanswered) when wait has passed since the command went out, the
+// route is given up as down, with a jumpError: the device has shown
+// nothing and was sent nothing, and routeDown lets the next route go.
+func awaitJumpAnswer(ctx context.Context, exp *expecter, target string, wait time.Duration) error {
+	for exp.jumpUnanswered() && !exp.Closed() {
+		// (The seconds said are those waited: the moments after the jump
+		// command, jumpSeen, are waited whatever the setting.)
+		if age := exp.jumpAge(); age >= wait && exp.jumpUnanswered() {
+			return &jumpError{fmt.Sprintf("踏み台から %s へのジャンプに、%d 秒待っても応答がありませんでした", target, int(age/time.Second))}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return nil
 }
 
 func altRouteMark(label string) string {

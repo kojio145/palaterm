@@ -133,6 +133,18 @@ func bridgeTelnet(ch ssh.Channel, target string) {
 		io.WriteString(ch, "\r\n% Connection timed out; remote host not responding\r\n")
 		return
 	}
+	// A target in 203.0.113.0/24 (TEST-NET-3) stands for a device that does
+	// not answer behind a hop whose telnet goes on trying longer than the
+	// login wait (a Linux hop: two minutes): no word of a failure comes.
+	if strings.HasPrefix(target, "203.0.113.") {
+		io.WriteString(ch, "\r\nTrying "+target+"...\r\n")
+		buf := make([]byte, 256)
+		for {
+			if _, err := ch.Read(buf); err != nil {
+				return
+			}
+		}
+	}
 	conn, err := net.DialTimeout("tcp", target, 3*time.Second)
 	if err != nil {
 		io.WriteString(ch, "\r\ntelnet: Unable to connect to remote host: Connection refused\r\n")

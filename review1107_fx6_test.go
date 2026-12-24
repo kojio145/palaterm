@@ -288,6 +288,8 @@ func TestSaveSettingsRangesAndTemplates(t *testing.T) {
 		{func(s *model.Settings) { s.CommandTimeout = 3601 }, "コマンドタイムアウトは 1〜3600"},
 		{func(s *model.Settings) { s.LoginTimeout = 3601 }, "ログイン待ちは 0〜3600"},
 		{func(s *model.Settings) { s.LoginTimeout = -1 }, "ログイン待ちは 0〜3600"},
+		{func(s *model.Settings) { s.AltRouteWait = 3601 }, "予備の経路へ切り替えるまでの待ちは 1〜3600"},
+		{func(s *model.Settings) { s.AltRouteWait = -1 }, "予備の経路へ切り替えるまでの待ちは 1〜3600"},
 		{func(s *model.Settings) { s.PasteLineDelayMs = 5001 }, "貼り付けの行間待ち（シリアル）は 0〜5000"},
 		{func(s *model.Settings) { s.PasteLineDelayMs = -2 }, "貼り付けの行間待ち（シリアル）は 0〜5000"},
 		{func(s *model.Settings) { s.PasteLineDelayNetMs = -1 }, "貼り付けの行間待ち（SSH・Telnet）は 0〜5000"},
